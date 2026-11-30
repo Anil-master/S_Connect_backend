@@ -8,7 +8,7 @@ from datetime import datetime
 from app.core.errors import AppError, ErrorCode
 from app.modules.auth.models import OtpChallenge, RefreshToken, User
 from app.modules.bookings.models import SLOT_HOLDING, Booking, BookingEvent, BookingStatus
-from app.modules.companions.models import AvailabilityWindow, CompanionProfile, Listing
+from app.modules.companions.models import ApprovalStatus, AvailabilityWindow, CompanionProfile, Listing
 from app.modules.payments.models import LedgerTransaction, Payment, PaymentStatus, Refund
 from app.modules.payouts.service import Payout, PayoutStatus
 
@@ -94,6 +94,32 @@ class MemoryCompanions:
     async def save_profile(self, profile: CompanionProfile) -> None:
         self.profiles[profile.user_id] = profile.model_copy(deep=True)
 
+    async def profiles_by_status(self, status: ApprovalStatus, limit: int = 50) -> list[CompanionProfile]:
+        return [p.model_copy(deep=True) for p in self.profiles.values() if p.approval_status is status][
+            :limit
+        ]
+
+    async def profiles_with_pending_changes(self, limit: int = 50) -> list[CompanionProfile]:
+        return [p.model_copy(deep=True) for p in self.profiles.values() if p.pending_content][:limit]
+
+    async def listings_for(self, companion_id: str, active_only: bool = False) -> list[Listing]:
+        return [
+            x.model_copy(deep=True)
+            for x in self.listings.values()
+            if x.companion_id == companion_id and (x.active or not active_only)
+        ]
+
+    async def remove_availability(self, companion_id: str, window_id: str) -> bool:
+        before = len(self.windows)
+        self.windows = [w for w in self.windows if not (w.companion_id == companion_id and w.id == window_id)]
+        return len(self.windows) < before
+
+    async def set_payout_account(self, companion_id: str, linked_account_id: str, active: bool) -> None:
+        if active:
+            self.linked[companion_id] = linked_account_id
+        else:
+            self.linked.pop(companion_id, None)
+
     async def get_listing(self, listing_id: str) -> Listing | None:
         item = self.listings.get(listing_id)
         return item.model_copy(deep=True) if item else None
@@ -111,7 +137,7 @@ class MemoryCompanions:
         ]
 
     async def add_availability(self, window: AvailabilityWindow) -> None:
-        self.windows.append(window)
+        self.windows.append(window.model_copy())
 
     async def is_blocked(self, user_a: str, user_b: str) -> bool:
         return (user_a, user_b) in self.blocks or (user_b, user_a) in self.blocks

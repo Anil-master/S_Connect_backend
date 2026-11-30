@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import date
 from enum import StrEnum
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel
 
@@ -29,6 +29,7 @@ class ProviderOutcome(StrEnum):
 class ProviderResult(BaseModel):
     provider_reference: str
     user_id: str
+    subject: Literal["customer", "companion"] = "customer"  # companion = full onboarding check
     outcome: ProviderOutcome
     verified_date_of_birth: date | None = None
     face_match: bool | None = None

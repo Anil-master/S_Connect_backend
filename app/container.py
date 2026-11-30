@@ -13,6 +13,7 @@ from app.modules.auth.service import AuthService, SmsSender
 from app.modules.bookings.repository import BookingRepository
 from app.modules.bookings.service import BookingService
 from app.modules.companions.models import CompanionRepository
+from app.modules.companions.service import CompanionService
 from app.modules.identity.service import IdentityService, KycProvider
 from app.modules.payments.models import LedgerRepository, PaymentRepository
 from app.modules.payments.provider import PaymentProvider
@@ -44,6 +45,7 @@ class Container:
     auth: AuthService
     identity: IdentityService
     bookings: BookingService
+    companion_service: CompanionService
     payments: PaymentService
     payouts: PayoutService
     providers: dict[str, Any]
@@ -84,6 +86,7 @@ def build_container(
     bookings = BookingService(
         bookings_repo, users, companions, events, clock, policy, start_code_pepper=secrets.start_code_pepper
     )
+    companion_service = CompanionService(companions, users, bookings_repo, clock, policy)
     payments = PaymentService(
         payments_repo, ledger, payment_provider, bookings, clock, webhook_secret=secrets.webhook_secret
     )
@@ -111,6 +114,7 @@ def build_container(
         auth=auth,
         identity=identity,
         bookings=bookings,
+        companion_service=companion_service,
         payments=payments,
         payouts=payouts,
         providers={"sms": sms, "kyc": kyc, "payment": payment_provider},

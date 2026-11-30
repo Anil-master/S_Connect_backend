@@ -68,3 +68,54 @@ async def test_customer_books_over_http(client, world: World) -> None:  # type: 
     r = await client.post("/api/v1/bookings", json=body, headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 201, r.text
     assert r.json()["amount_paise"] == 100_000 and "start_code_salt" not in r.json()
+
+
+async def test_companion_onboarding_over_http(client, world: World) -> None:  # type: ignore[no-untyped-def]
+    from datetime import date
+
+    from app.modules.auth.models import Role
+
+    token = await login(client, world, "+919711111111")
+    h = {"Authorization": f"Bearer {token}"}
+    r = await client.post("/api/v1/companion-applications", headers=h)
+    assert r.status_code == 200 and "photos" in r.json()["missing"]
+    assert "content_flags" not in r.json()  # reviewer-only data is not exposed
+    content = {
+        "display_name": "Meera",
+        "bio": "x" * 60,
+        "city": "Jaipur",
+        "languages": ["Hindi"],
+        "interests": [],
+        "activities": ["museum_culture"],
+        "photo_refs": ["p/1.jpg"],
+    }
+    assert (
+        await client.put("/api/v1/companion-applications/me/content", json=content, headers=h)
+    ).status_code == 200
+    await client.put("/api/v1/companion-applications/me/location", json={"lat": 26.9, "lng": 75.8}, headers=h)
+    keys = [k for k, _ in world.c.policy.consent_versions]
+    await client.post("/api/v1/companion-applications/me/consents", json={"keys": keys}, headers=h)
+    user = await world.c.users.get_by_phone("+919711111111")
+    assert user
+    await world.c.companion_service.record_identity_result(
+        user.id, passed=True, verified_dob=date(1995, 1, 1)
+    )
+    r = await client.post("/api/v1/companion-applications/me/submit", headers=h)
+    assert r.status_code == 200 and r.json()["approval_status"] == "SUBMITTED"
+
+    # A normal user cannot approve; a reviewer can.
+    r = await client.post(
+        f"/api/v1/admin/companion-applications/{user.id}/decision", json={"decision": "APPROVED"}, headers=h
+    )
+    assert r.status_code == 403
+    reviewer = await world.c.users.get(world.customer.id)
+    assert reviewer
+    reviewer.roles = {Role.VERIFICATION_REVIEWER}
+    await world.c.users.save(reviewer)
+    rh = {"Authorization": f"Bearer {await login(client, world, world.customer.phone)}"}
+    r = await client.post(
+        f"/api/v1/admin/companion-applications/{user.id}/decision", json={"decision": "APPROVED"}, headers=rh
+    )
+    assert r.status_code == 200, r.text
+    r = await client.get(f"/api/v1/companions/{user.id}")
+    assert r.status_code == 200 and r.json()["display_name"] == "Meera"

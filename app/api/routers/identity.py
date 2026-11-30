@@ -35,5 +35,12 @@ async def kyc_webhook(
     if not secret or not hmac.compare_digest(expected, x_signature):
         raise AppError(ErrorCode.UNAUTHORIZED, "Invalid webhook signature")
     result = ProviderResult.model_validate_json(raw)
+    if result.subject == "companion":
+        profile = await c.companion_service.record_identity_result(
+            result.user_id,
+            passed=result.outcome.value == "PASSED" and bool(result.face_match),
+            verified_dob=result.verified_date_of_birth,
+        )
+        return {"status": "VERIFIED" if profile.identity_verified else "NOT_VERIFIED"}
     user = await c.identity.apply_provider_result(result)
     return {"status": user.customer_verification.value}

@@ -17,7 +17,7 @@ from app.core.errors import AppError, ErrorCode
 from app.infra.mongo.base import from_doc, to_doc
 from app.modules.auth.models import OtpChallenge, RefreshToken, User
 from app.modules.bookings.models import SLOT_HOLDING, Booking, BookingEvent, BookingStatus
-from app.modules.companions.models import AvailabilityWindow, CompanionProfile, Listing
+from app.modules.companions.models import ApprovalStatus, AvailabilityWindow, CompanionProfile, Listing
 from app.modules.payments.models import LedgerTransaction, Payment, PaymentStatus, Refund
 from app.modules.payouts.service import Payout, PayoutStatus
 
@@ -106,6 +106,31 @@ class MongoCompanions:
             {"_id": profile.user_id}, to_doc(profile, id_field="user_id"), upsert=True
         )
 
+    async def profiles_by_status(self, status: ApprovalStatus, limit: int = 50) -> list[CompanionProfile]:
+        cursor = self.profiles.find({"approval_status": status.value}).sort("submitted_at", 1).limit(limit)
+        return [_must(from_doc(CompanionProfile, d, id_field="user_id")) async for d in cursor]
+
+    async def profiles_with_pending_changes(self, limit: int = 50) -> list[CompanionProfile]:
+        cursor = self.profiles.find({"pending_content": {"$ne": None}}).limit(limit)
+        return [_must(from_doc(CompanionProfile, d, id_field="user_id")) async for d in cursor]
+
+    async def listings_for(self, companion_id: str, active_only: bool = False) -> list[Listing]:
+        q: dict[str, Any] = {"companion_id": companion_id}
+        if active_only:
+            q["active"] = True
+        return [_must(from_doc(Listing, d)) async for d in self.listings.find(q)]
+
+    async def remove_availability(self, companion_id: str, window_id: str) -> bool:
+        res = await self.windows.delete_one({"_id": window_id, "companion_id": companion_id})
+        return res.deleted_count == 1
+
+    async def set_payout_account(self, companion_id: str, linked_account_id: str, active: bool) -> None:
+        await self.payout_accounts.update_one(
+            {"_id": companion_id},
+            {"$set": {"linked_account_id": linked_account_id, "status": "ACTIVE" if active else "INACTIVE"}},
+            upsert=True,
+        )
+
     async def get_listing(self, listing_id: str) -> Listing | None:
         return from_doc(Listing, await self.listings.find_one({"_id": listing_id}))
 
@@ -118,7 +143,7 @@ class MongoCompanions:
         cursor = self.windows.find(
             {"companion_id": companion_id, "start_at": {"$lt": end}, "end_at": {"$gt": start}}
         )
-        return [_must(from_doc(AvailabilityWindow, d, id_field="")) async for d in cursor]
+        return [_must(from_doc(AvailabilityWindow, d)) async for d in cursor]
 
     async def add_availability(self, window: AvailabilityWindow) -> None:
         await self.windows.insert_one(to_doc(window))

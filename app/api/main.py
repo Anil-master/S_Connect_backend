@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.api.routers import admin, auth, bookings, identity, payments
+from app.api.routers import admin, auth, bookings, companions, identity, payments
 from app.api.schemas import ErrorBody
 from app.core.config import get_settings
 from app.core.errors import HTTP_STATUS, AppError, ErrorCode
@@ -77,7 +77,14 @@ def create_app() -> FastAPI:
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    for r in (auth.router, identity.router, bookings.router, payments.router, admin.router):
+    for r in (
+        auth.router,
+        identity.router,
+        companions.router,
+        bookings.router,
+        payments.router,
+        admin.router,
+    ):
         app.include_router(r, prefix="/api/v1")
     return app
 
