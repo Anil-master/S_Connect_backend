@@ -1,0 +1,52 @@
+[project]
+name = "companion-backend"
+version = "0.1.0"
+description = "Social Companionship & Experience Booking Platform - backend (FastAPI modular monolith)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "gunicorn>=23.0",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pymongo>=4.10",          # async API: pymongo.AsyncMongoClient
+    "celery[redis]>=5.4",
+    "redis>=5.2",
+    "PyJWT>=2.10",
+    "httpx>=0.28",
+    "python-socketio>=5.11",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "anyio>=4.6",
+    "mypy>=1.13",
+    "ruff>=0.8",
+    "pip-audit>=2.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "DTZ", "RUF"]
+ignore = ["S101"]  # assert is fine in tests
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106"]  # test-only secrets
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# Third-party packages without stubs in some environments
+module = ["celery.*", "socketio.*"]
+ignore_missing_imports = true
