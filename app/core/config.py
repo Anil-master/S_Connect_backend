@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     razorpay_key_id: str = ""
     razorpay_key_secret: SecretStr = SecretStr("")
     razorpay_webhook_secret: SecretStr
+    kyc_webhook_secret: SecretStr = SecretStr("")
 
     use_fake_providers: bool = True
 

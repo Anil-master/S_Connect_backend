@@ -170,6 +170,12 @@ class MemoryBookings:
                 out.append(b.model_copy(deep=True))
         return out
 
+    async def for_user(self, user_id: str, limit: int = 50) -> list[Booking]:
+        mine = [b for b in self.items.values() if user_id in (b.customer_id, b.companion_id)]
+        return [
+            b.model_copy(deep=True) for b in sorted(mine, key=lambda b: b.created_at, reverse=True)[:limit]
+        ]
+
     async def add_event(self, event: BookingEvent) -> None:
         self.events.append(event)
 
