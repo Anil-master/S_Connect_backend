@@ -34,6 +34,7 @@ class Secrets:
 @dataclass
 class Container:
     clock: Clock
+    secrets: Secrets
     policy: Policy
     events: EventBus
     users: UserRepository
@@ -103,6 +104,7 @@ def build_container(
 
     return Container(
         clock=clock,
+        secrets=secrets,
         policy=policy,
         events=events,
         users=users,

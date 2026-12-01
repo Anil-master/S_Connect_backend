@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from pymongo import ReturnDocument
+from pymongo import ASCENDING, ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError
 
@@ -240,6 +240,10 @@ class MongoBookings:
 
     async def add_event(self, event: BookingEvent) -> None:
         await self.events.insert_one(to_doc(event))
+
+    async def events_for(self, booking_id: str) -> list[BookingEvent]:
+        cursor = self.events.find({"booking_id": booking_id}).sort("at", ASCENDING)
+        return [e for d in await cursor.to_list() if (e := from_doc(BookingEvent, d, id_field=""))]
 
 
 class MongoPayments:

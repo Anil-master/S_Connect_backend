@@ -205,6 +205,9 @@ class MemoryBookings:
     async def add_event(self, event: BookingEvent) -> None:
         self.events.append(event)
 
+    async def events_for(self, booking_id: str) -> list[BookingEvent]:
+        return sorted((e for e in self.events if e.booking_id == booking_id), key=lambda e: e.at)
+
 
 class MemoryPayments:
     def __init__(self) -> None:

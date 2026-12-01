@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.api.routers import admin, auth, bookings, companions, identity, payments
+from app.api.routers import admin, auth, bookings, companions, dev, identity, payments
 from app.api.schemas import ErrorBody
 from app.container import Container, build_memory_container
 from app.core.clock import SystemClock
@@ -122,6 +122,8 @@ def create_app() -> FastAPI:
         admin.router,
     ):
         app.include_router(r, prefix="/api/v1")
+    if settings.dev_tools_enabled:
+        app.include_router(dev.router, prefix="/api/v1")
     return app
 
 
