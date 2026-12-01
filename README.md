@@ -16,18 +16,60 @@ Pydantic v2 + PyMongo async + Celery/Redis.
 | Companion onboarding (`modules/companions`) | Application draft, completeness checklist, consents with versions, companion identity result (18+), contact-detail and prohibited-service checks with reviewer flags, review queue, approve/reject/more-info, pause, suspend/reinstate, reviewed edits for live profiles, fuzzed location (~1 km grid), payout account link | Tested |
 | Listings and availability | Hourly/package listings with rate limits and category checks, activate/deactivate, availability windows (horizon, length, overlap), bookable free slots excluding held bookings, public profile with block check | Tested |
 | Chat masking (`modules/chat`) | Masks phone numbers (incl. spelled-out English/Hindi digits), emails, UPI IDs, payment links and social handles | Tested |
-| HTTP API (`api/`) | FastAPI routers for auth, verification, companion applications/listings/availability, public profiles, bookings, payments, admin; standard error body; request IDs; staff roles + audit events | Written, **not run here** |
+| HTTP API (`api/`) | FastAPI routers for auth, verification, companion applications/listings/availability, public profiles, bookings, payments, admin; standard error body; request IDs; staff roles + audit events; fully documented in Swagger | Tested (in-memory) |
+| Dev tools (`api/routers/dev.py`, `dev/seed.py`) | In-memory mode, demo seed, OTP lookup, simulated KYC and signed Razorpay webhooks, sweeper trigger, booking event history. Only when `APP_ENV != production` and `USE_FAKE_PROVIDERS=true` | Tested |
 | MongoDB (`infra/mongo`) | Repositories, transaction-based accept with overlap guard, indexes script | Written, **not run here** |
 | Jobs (`jobs/`) | Celery Beat sweepers every minute + payout processing | Written, **not run here** |
 | Razorpay (`infra/razorpay.py`) | Orders, refunds, Route transfers via httpx | Written, **verify against Razorpay docs** |
 
-"Not run here" = the build environment had no FastAPI/PyMongo/Celery installed, so
-those layers were compiled and linted but not executed. `tests/test_api.py` runs
-automatically once dependencies are installed.
+"Not run here" = executed only against in-memory adapters, not a live MongoDB,
+Redis or Razorpay.
 
 Policy values (activity categories, ₹200–₹10,000/hour rate range, 60-day availability horizon, 20% commission, 4 h response window, 30 min payment window, 3 h lead
 time, 20 min no-show grace, 24 h auto-complete, cancellation tiers) live in
 `app/core/policy.py`. They are the **proposals** from BRD Section 20, not approved values.
+
+## Test APIs in 2 minutes (no Docker)
+
+```bash
+uv sync
+STORAGE_BACKEND=memory SEED_DEMO_DATA=true uv run uvicorn app.api.main:app --reload
+```
+
+Open **http://127.0.0.1:8000/api/v1/docs**. The terminal prints the seeded users:
+
+| Phone | Who |
+|---|---|
+| `+919000000001` | Verified customer |
+| `+919000000002` | Approved companion: ₹500/h `food_coffee` listing, 10:00-20:00 IST for 7 days, payout account linked |
+| `+919000000003` | `super_admin` (passes every staff role check) |
+
+Everything lives in memory and is re-created on every restart (and on every `--reload`), so
+ids change. Real SMS, KYC and Razorpay are never called; the **dev** endpoints stand in for them.
+
+**Sign in:** `POST /auth/send-otp` → `GET /dev/otp/{phone}` → `POST /auth/verify-otp` → click
+**Authorize**, paste `access_token`. Tokens last 15 minutes. Swagger keeps the token across page
+reloads, and only holds one at a time, so switch users by signing in again and re-authorizing.
+
+**Book:** `POST /bookings` (the example is pre-filled with the seeded companion and listing)
+→ as the companion `POST /bookings/{id}/accept` → `POST /dev/bookings/{id}/simulate-payment`
+→ `CONFIRMED`. Check-in needs the clock: the start code opens 15 minutes before `start_at`, and
+bookings start at least 3 hours ahead. Pick the earliest free slot from
+`GET /companions/{id}/availability` and come back then. `tests/test_swagger_dev.py` runs the whole
+flow with a fake clock.
+
+| Dev endpoint | Replaces |
+|---|---|
+| `GET /dev/otp/{phone}` | Reading the SMS |
+| `POST /dev/users/{id}/verify-customer` | KYC webhook for a customer (PASSED, age 25) |
+| `POST /dev/users/{id}/verify-companion-identity` | KYC webhook for a companion applicant |
+| `POST /dev/users/{id}/roles` | Granting staff roles (sign in again afterwards) |
+| `POST /dev/bookings/{id}/simulate-payment` | Razorpay checkout + signed `payment.captured` webhook |
+| `POST /dev/run-sweepers` | Celery Beat (expiry, auto-complete, payouts) |
+| `GET /dev/bookings/{id}/events` | Looking at the `booking_events` collection |
+
+With MongoDB instead: start Mongo as below, then `uv run python -m app.dev.seed` (idempotent)
+and run uvicorn with a single worker (the fake SMS outbox lives in the API process).
 
 ## Run locally
 
@@ -45,7 +87,7 @@ uv run celery -A app.jobs.celery_app beat -l info
 ## Checks
 
 ```bash
-uv run pytest -p anyio          # 54 domain tests + API tests
+uv run pytest -p anyio          # domain, API, OpenAPI and dev-flow tests
 uv run ruff check . && uv run ruff format --check .
 uv run mypy app                 # strict
 ```
@@ -58,7 +100,8 @@ app/
   modules/     auth, identity, companions, bookings, payments, payouts, chat
                (each: models, repository protocol, service with business rules)
   infra/       memory repos (tests), mongo repos + indexes, fakes, razorpay, wiring
-  api/         FastAPI app, dependencies, schemas, routers
+  api/         FastAPI app, dependencies, schemas, OpenAPI docs helpers, routers (dev.py = dev only)
+  dev/         demo seed (python -m app.dev.seed)
   jobs/        Celery app and Beat schedule
 tests/
 ```
