@@ -48,21 +48,21 @@ def _run(fn: Callable[[Container], Awaitable[int]]) -> int:
     return asyncio.run(main())
 
 
-@celery.task(name="sweep.expire_unanswered")  # type: ignore[misc]
+@celery.task(name="sweep.expire_unanswered")  # type: ignore[untyped-decorator]
 def expire_unanswered() -> int:
     return _run(lambda c: c.bookings.expire_unanswered())
 
 
-@celery.task(name="sweep.expire_unpaid")  # type: ignore[misc]
+@celery.task(name="sweep.expire_unpaid")  # type: ignore[untyped-decorator]
 def expire_unpaid() -> int:
     return _run(lambda c: c.bookings.expire_unpaid())
 
 
-@celery.task(name="sweep.auto_complete")  # type: ignore[misc]
+@celery.task(name="sweep.auto_complete")  # type: ignore[untyped-decorator]
 def auto_complete() -> int:
     return _run(lambda c: c.bookings.auto_complete())
 
 
-@celery.task(name="payouts.process_eligible")  # type: ignore[misc]
+@celery.task(name="payouts.process_eligible")  # type: ignore[untyped-decorator]
 def process_eligible_payouts() -> int:
     return _run(lambda c: c.payouts.process_eligible())
