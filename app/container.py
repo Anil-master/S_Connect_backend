@@ -69,6 +69,7 @@ def build_container(
     kyc: KycProvider,
     payment_provider: PaymentProvider,
     policy: Policy = DEFAULT_POLICY,
+    static_otp: str | None = None,
 ) -> Container:
     events = EventBus()
     auth = AuthService(
@@ -82,6 +83,7 @@ def build_container(
         otp_pepper=secrets.otp_pepper,
         access_ttl_seconds=secrets.access_ttl_seconds,
         refresh_ttl_days=secrets.refresh_ttl_days,
+        otp_generator=(lambda: static_otp) if static_otp else None,
     )
     identity = IdentityService(users, kyc, clock, policy)
     bookings = BookingService(
@@ -123,7 +125,9 @@ def build_container(
     )
 
 
-def build_memory_container(clock: Clock, secrets: Secrets, policy: Policy = DEFAULT_POLICY) -> Container:
+def build_memory_container(
+    clock: Clock, secrets: Secrets, policy: Policy = DEFAULT_POLICY, *, static_otp: str | None = None
+) -> Container:
     from app.infra.fakes import FakeKyc, FakePaymentProvider, FakeSms
     from app.infra.memory.repos import (
         MemoryBookings,
@@ -153,4 +157,5 @@ def build_memory_container(clock: Clock, secrets: Secrets, policy: Policy = DEFA
         sms=FakeSms(),
         kyc=FakeKyc(),
         payment_provider=FakePaymentProvider(),
+        static_otp=static_otp,
     )

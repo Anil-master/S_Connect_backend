@@ -62,6 +62,7 @@ def build_mongo_container(settings: Settings) -> tuple[Container, AsyncMongoClie
         sms=FakeSms(),
         kyc=FakeKyc(),
         payment_provider=payment_provider,
+        static_otp=settings.static_otp,
     )
     audit = db["audit_logs"]
 

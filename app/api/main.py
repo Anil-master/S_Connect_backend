@@ -17,7 +17,7 @@ from app.api.routers import admin, auth, bookings, companions, dev, identity, pa
 from app.api.schemas import ErrorBody
 from app.container import Container, build_memory_container
 from app.core.clock import SystemClock
-from app.core.config import Settings, get_settings
+from app.core.config import STATIC_OTP, Settings, get_settings
 from app.core.errors import HTTP_STATUS, AppError, ErrorCode
 from app.infra.wiring import build_mongo_container, secrets_from
 
@@ -55,7 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 async def _memory_container(app: FastAPI, settings: Settings) -> Container:
     if settings.is_production:
         raise RuntimeError("STORAGE_BACKEND=memory is not allowed when APP_ENV=production")
-    container = build_memory_container(SystemClock(), secrets_from(settings))
+    container = build_memory_container(SystemClock(), secrets_from(settings), static_otp=settings.static_otp)
 
     async def log_audit(event: dict[str, Any]) -> None:
         log.info("AUDIT %s", event)
@@ -166,6 +166,8 @@ def create_app() -> FastAPI:
         app.include_router(r, prefix="/api/v1")
     if settings.dev_tools_enabled:
         app.include_router(dev.router, prefix="/api/v1")
+    if settings.bypass_otp:
+        log.warning("BYPASS_OTP=true: every OTP is %s. Testing only.", STATIC_OTP)
     return app
 
 

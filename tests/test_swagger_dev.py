@@ -37,7 +37,8 @@ def _env(monkeypatch: pytest.MonkeyPatch, **values: str) -> None:
 
 
 @pytest.fixture(autouse=True)
-def fresh_settings() -> Iterator[None]:
+def fresh_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("BYPASS_OTP", "false")  # independent of the developer's .env
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -278,3 +279,40 @@ async def test_full_booking_flow_with_dev_helpers(
 
 def parse_dt(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+# ---------------------------------------------------------------- BYPASS_OTP
+async def test_static_otp_when_bypass_enabled(clock: FakeClock) -> None:
+    from app.container import build_memory_container
+    from app.core.config import STATIC_OTP
+    from tests.conftest import SECRETS
+
+    c = build_memory_container(clock, SECRETS, static_otp=STATIC_OTP)
+    await c.auth.send_otp(CUSTOMER_PHONE)
+    assert c.providers["sms"].sent[-1] == (CUSTOMER_PHONE, "123456")
+    user, tokens = await c.auth.verify_otp(CUSTOMER_PHONE, "123456")
+    assert user.phone == CUSTOMER_PHONE and tokens.access_token
+    # The usual OTP rules still apply: the code is single use.
+    with pytest.raises(Exception, match="Invalid or expired OTP"):
+        await c.auth.verify_otp(CUSTOMER_PHONE, "123456")
+
+
+async def test_random_otp_by_default(c: Container) -> None:
+    codes = set()
+    for i in range(3):
+        phone = f"+91900000010{i}"
+        await c.auth.send_otp(phone)
+        codes.add(c.providers["sms"].sent[-1][1])
+    assert len(codes) > 1
+
+
+def test_bypass_otp_refused_in_production(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    _env(monkeypatch, APP_ENV="production", BYPASS_OTP="true")
+    with pytest.raises(ValidationError, match="BYPASS_OTP"):
+        get_settings()
+    _env(monkeypatch, APP_ENV="development", BYPASS_OTP="true")
+    assert get_settings().static_otp == "123456"
+    _env(monkeypatch, BYPASS_OTP="false")
+    assert get_settings().static_otp is None

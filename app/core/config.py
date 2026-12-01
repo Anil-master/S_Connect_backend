@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+STATIC_OTP = "123456"
 
 
 class Settings(BaseSettings):
@@ -33,10 +35,22 @@ class Settings(BaseSettings):
     # Local development: "memory" keeps everything in-process (no MongoDB/Redis needed).
     storage_backend: Literal["mongo", "memory"] = "mongo"
     seed_demo_data: bool = False  # memory mode: create demo users at startup (see app/dev/seed.py)
+    # Testing only: every OTP is STATIC_OTP (123456) instead of a random code. Refused in production.
+    bypass_otp: bool = False
+
+    @model_validator(mode="after")
+    def _no_test_shortcuts_in_production(self) -> Self:
+        if self.is_production and self.bypass_otp:
+            raise ValueError("BYPASS_OTP=true is not allowed when APP_ENV=production")
+        return self
 
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def static_otp(self) -> str | None:
+        return STATIC_OTP if self.bypass_otp else None
 
     @property
     def dev_tools_enabled(self) -> bool:

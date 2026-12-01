@@ -87,6 +87,7 @@ Backend for the Social Companionship & Experience Booking Platform.
 ## Sign in from this page
 1. `POST /api/v1/auth/send-otp` with `{"phone": "+919000000001"}` (seeded verified customer).
 2. `GET /api/v1/dev/otp/{phone}` returns the code the fake SMS provider "sent" (dev only).
+   With `BYPASS_OTP=true` the code is always `123456`.
 3. `POST /api/v1/auth/verify-otp` with the phone and code. Copy `access_token` from the response.
 4. Click **Authorize** (top right), paste the token (without the `Bearer ` prefix) and close the dialog.
    Swagger keeps it across page reloads. Access tokens last 15 minutes; use `/auth/refresh` or sign in again.

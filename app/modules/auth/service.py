@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
@@ -68,6 +69,7 @@ class AuthService:
         otp_pepper: str,
         access_ttl_seconds: int = 900,
         refresh_ttl_days: int = 30,
+        otp_generator: Callable[[], str] | None = None,
     ) -> None:
         self._users = users
         self._otps = otps
@@ -79,6 +81,8 @@ class AuthService:
         self._pepper = otp_pepper
         self._access_ttl = access_ttl_seconds
         self._refresh_ttl = timedelta(days=refresh_ttl_days)
+        # Injectable only so local testing can use a fixed code (BYPASS_OTP); all other OTP rules apply.
+        self._otp_generator = otp_generator or (lambda: numeric_code(6))
 
     # ---------- OTP ----------
     async def send_otp(self, raw_phone: str) -> None:
@@ -94,7 +98,7 @@ class AuthService:
         ):
             raise AppError(ErrorCode.RATE_LIMITED, "Too many OTP requests. Try again later")
 
-        code = numeric_code(6)
+        code = self._otp_generator()
         await self._otps.insert(
             OtpChallenge(
                 phone=phone,

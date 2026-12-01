@@ -48,7 +48,9 @@ Everything lives in memory and is re-created on every restart (and on every `--r
 ids change. Real SMS, KYC and Razorpay are never called; the **dev** endpoints stand in for them.
 
 **Sign in:** `POST /auth/send-otp` → `GET /dev/otp/{phone}` → `POST /auth/verify-otp` → click
-**Authorize**, paste `access_token`. Tokens last 15 minutes. Swagger keeps the token across page
+**Authorize**, paste `access_token`. With `BYPASS_OTP=true` in `.env` the OTP is always `123456`
+(skip the `/dev/otp` step); expiry, attempt and resend limits still apply. The app refuses to
+start with `BYPASS_OTP=true` and `APP_ENV=production`. Tokens last 15 minutes. Swagger keeps the token across page
 reloads, and only holds one at a time, so switch users by signing in again and re-authorizing.
 
 **Book:** `POST /bookings` (the example is pre-filled with the seeded companion and listing)
