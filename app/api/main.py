@@ -6,6 +6,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -13,28 +14,63 @@ from fastapi.responses import JSONResponse
 
 from app.api.routers import admin, auth, bookings, companions, identity, payments
 from app.api.schemas import ErrorBody
-from app.core.config import get_settings
+from app.container import Container, build_memory_container
+from app.core.clock import SystemClock
+from app.core.config import Settings, get_settings
 from app.core.errors import HTTP_STATUS, AppError, ErrorCode
-from app.infra.wiring import build_mongo_container
+from app.infra.wiring import build_mongo_container, secrets_from
 
 log = logging.getLogger("app")
+
+
+def _configure_logging() -> None:
+    """uvicorn only configures its own loggers; give ours a handler so startup info is visible."""
+    if not log.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     [%(name)s] %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
-    container, client = build_mongo_container(settings)
-    app.state.container = container
     app.state.razorpay_key_id = settings.razorpay_key_id
     app.state.kyc_webhook_secret = settings.kyc_webhook_secret.get_secret_value()
+    if settings.storage_backend == "memory":
+        app.state.container = await _memory_container(settings)
+        yield
+        return
+    container, client = build_mongo_container(settings)
+    app.state.container = container
+    if settings.seed_demo_data:
+        log.warning("SEED_DEMO_DATA is only applied in memory mode; for Mongo run: python -m app.dev.seed")
     try:
         yield
     finally:
         await client.close()
 
 
+async def _memory_container(settings: Settings) -> Container:
+    if settings.is_production:
+        raise RuntimeError("STORAGE_BACKEND=memory is not allowed when APP_ENV=production")
+    container = build_memory_container(SystemClock(), secrets_from(settings))
+
+    async def log_audit(event: dict[str, Any]) -> None:
+        log.info("AUDIT %s", event)
+
+    container.events.subscribe("audit", log_audit)
+    log.warning("In-memory storage: all data is lost when the server stops")
+    if settings.seed_demo_data:
+        from app.dev.seed import seed
+
+        await seed(container)
+    return container
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
+    _configure_logging()
     app = FastAPI(
         title="Social Companionship Platform API",
         version="0.1.0",

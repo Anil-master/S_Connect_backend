@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,9 +30,18 @@ class Settings(BaseSettings):
 
     use_fake_providers: bool = True
 
+    # Local development: "memory" keeps everything in-process (no MongoDB/Redis needed).
+    storage_backend: Literal["mongo", "memory"] = "mongo"
+    seed_demo_data: bool = False  # memory mode: create demo users at startup (see app/dev/seed.py)
+
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def dev_tools_enabled(self) -> bool:
+        """Dev helper endpoints (OTP lookup, simulated payments...) are only for local fake setups."""
+        return not self.is_production and self.use_fake_providers
 
 
 @lru_cache
