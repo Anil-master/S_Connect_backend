@@ -67,6 +67,14 @@ def errors(*statuses: int) -> dict[int | str, dict[str, Any]]:
     return out
 
 
+def openapi_error_response(status: int) -> dict[str, Any]:
+    """The same entry as `errors()`, already in OpenAPI form (for post-processing the schema)."""
+    entry = errors(status)[status]
+    content = {"application/json": {**entry["content"]["application/json"]}}
+    content["application/json"]["schema"] = {"$ref": "#/components/schemas/ErrorBody"}
+    return {"description": entry["description"], "content": content}
+
+
 # Common combinations
 PUBLIC = errors(400)
 SIGNED_IN = errors(400, 401)

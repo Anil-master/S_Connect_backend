@@ -1,15 +1,35 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Header, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Header, Query, Request
 
 from app.api.deps import ClaimsDep, ContainerDep
+from app.api.docs import errors
 from app.api.schemas import CheckoutOut
 
 router = APIRouter(tags=["payments"])
 
 
-@router.post("/payments/create-order")
-async def create_order(booking_id: str, request: Request, claims: ClaimsDep, c: ContainerDep) -> CheckoutOut:
+@router.post(
+    "/payments/create-order",
+    response_model=CheckoutOut,
+    summary="Create the checkout order for an accepted booking",
+    description=(
+        "**Who:** the booking's customer. **Requires** status `ACCEPTED_AWAITING_PAYMENT` and the "
+        "payment deadline not passed (`409` otherwise). Creates a Razorpay order for the server-side "
+        "amount; calling again returns the same open order. The booking is confirmed only by the signed "
+        "`payment.captured` webhook, never by the app. **Locally:** use "
+        "`POST /api/v1/dev/bookings/{booking_id}/simulate-payment` instead of the checkout SDK."
+    ),
+    responses=errors(400, 401, 404, 409),
+)
+async def create_order(
+    request: Request,
+    claims: ClaimsDep,
+    c: ContainerDep,
+    booking_id: Annotated[str, Query(description="Booking to pay for", examples=["4a7d2b811b5c3f16"])],
+) -> CheckoutOut:
     order = await c.payments.create_order(claims.user_id, booking_id)
     return CheckoutOut(
         payment_id=order.payment_id,

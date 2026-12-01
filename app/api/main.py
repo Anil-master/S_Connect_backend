@@ -12,6 +12,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from app.api.docs import API_DESCRIPTION, OPENAPI_TAGS, openapi_error_response
 from app.api.routers import admin, auth, bookings, companions, dev, identity, payments
 from app.api.schemas import ErrorBody
 from app.container import Container, build_memory_container
@@ -38,7 +39,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.razorpay_key_id = settings.razorpay_key_id
     app.state.kyc_webhook_secret = settings.kyc_webhook_secret.get_secret_value()
     if settings.storage_backend == "memory":
-        app.state.container = await _memory_container(settings)
+        app.state.container = await _memory_container(app, settings)
         yield
         return
     container, client = build_mongo_container(settings)
@@ -51,7 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await client.close()
 
 
-async def _memory_container(settings: Settings) -> Container:
+async def _memory_container(app: FastAPI, settings: Settings) -> Container:
     if settings.is_production:
         raise RuntimeError("STORAGE_BACKEND=memory is not allowed when APP_ENV=production")
     container = build_memory_container(SystemClock(), secrets_from(settings))
@@ -64,8 +65,31 @@ async def _memory_container(settings: Settings) -> Container:
     if settings.seed_demo_data:
         from app.dev.seed import seed
 
-        await seed(container)
+        app.state.demo = await seed(container)
     return container
+
+
+def _openapi(app: FastAPI) -> dict[str, Any]:
+    """FastAPI documents 422 for validation errors; this API answers 400 with ErrorBody instead."""
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = FastAPI.openapi(app)
+    for path_item in schema.get("paths", {}).values():
+        for operation in path_item.values():
+            responses = operation.get("responses", {})
+            if responses.pop("422", None) is not None and "400" not in responses:
+                responses["400"] = openapi_error_response(400)
+    components = schema.get("components", {}).get("schemas", {})
+    for unused in ("HTTPValidationError", "ValidationError"):
+        components.pop(unused, None)
+    demo = getattr(app.state, "demo", None)
+    if demo is not None and "BookingRequestIn" in components:
+        # Seeded memory mode: make "Try it out" on POST /bookings work without editing ids.
+        ids = {"companion_id": demo.by_label("companion").user_id, "listing_id": demo.listing_id}
+        target = components["BookingRequestIn"]
+        target["examples"] = [{**example, **ids} for example in target.get("examples", [])]
+    app.openapi_schema = schema
+    return schema
 
 
 def create_app() -> FastAPI:
@@ -74,11 +98,22 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Social Companionship Platform API",
         version="0.1.0",
+        summary="Companion onboarding, bookings, payments and payouts.",
+        description=API_DESCRIPTION,
+        openapi_tags=OPENAPI_TAGS,
         lifespan=lifespan,
         openapi_url=None if settings.is_production else "/api/v1/openapi.json",
         docs_url=None if settings.is_production else "/api/v1/docs",
         redoc_url=None,
+        swagger_ui_parameters={
+            "persistAuthorization": True,
+            "displayRequestDuration": True,
+            "tryItOutEnabled": True,
+            "docExpansion": "none",
+            "filter": True,
+        },
     )
+    app.openapi = lambda: _openapi(app)  # type: ignore[method-assign]
 
     @app.middleware("http")
     async def request_id(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -108,6 +143,13 @@ def create_app() -> FastAPI:
             request_id=getattr(request.state, "request_id", None),
         )
         return JSONResponse(status_code=400, content=body.model_dump())
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+        rid = getattr(request.state, "request_id", None) or uuid.uuid4().hex
+        log.exception("Unhandled error (request_id=%s)", rid)
+        body = ErrorBody(code="INTERNAL_ERROR", message="Something went wrong", request_id=rid)
+        return JSONResponse(status_code=500, content=body.model_dump(), headers={"x-request-id": rid})
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, str]:

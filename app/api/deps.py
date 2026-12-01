@@ -13,7 +13,13 @@ from app.core.errors import AppError, ErrorCode
 from app.modules.auth.models import AccountStatus, Role
 from app.modules.auth.service import AccessClaims
 
-_bearer = HTTPBearer(auto_error=False)
+# One scheme for the whole API so Swagger shows a single "Authorize" entry.
+bearer_scheme = HTTPBearer(
+    auto_error=False,
+    scheme_name="BearerAuth",
+    bearerFormat="JWT",
+    description="Paste the `access_token` from POST /api/v1/auth/verify-otp (without `Bearer `).",
+)
 
 
 def get_container(request: Request) -> Container:
@@ -26,7 +32,7 @@ ContainerDep = Annotated[Container, Depends(get_container)]
 
 async def current_claims(
     c: ContainerDep,
-    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> AccessClaims:
     if creds is None:
         raise AppError(ErrorCode.UNAUTHORIZED, "Sign in required")
