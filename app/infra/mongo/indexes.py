@@ -26,6 +26,9 @@ INDEXES: dict[str, list[IndexModel]] = {
     "companion_profiles": [
         IndexModel([("approval_status", ASCENDING)]),
         IndexModel([("approx_location", GEOSPHERE)], sparse=True),
+        # Search by city (no lat/lng); "newest" sort
+        IndexModel([("approval_status", ASCENDING), ("content.city", ASCENDING)]),
+        IndexModel([("approval_status", ASCENDING), ("decided_at", DESCENDING)]),
     ],
     "companion_listings": [
         IndexModel([("companion_id", ASCENDING), ("active", ASCENDING)]),

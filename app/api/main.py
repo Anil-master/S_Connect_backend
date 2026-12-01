@@ -11,8 +11,9 @@ from typing import Any
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute, iter_route_contexts
 
-from app.api.docs import API_DESCRIPTION, OPENAPI_TAGS, openapi_error_response
+from app.api.docs import API_DESCRIPTION, openapi_tags, operation_id, polish_openapi
 from app.api.routers import admin, auth, bookings, companions, dev, identity, payments
 from app.api.schemas import ErrorBody
 from app.container import Container, build_memory_container
@@ -70,23 +71,26 @@ async def _memory_container(app: FastAPI, settings: Settings) -> Container:
 
 
 def _openapi(app: FastAPI) -> dict[str, Any]:
-    """FastAPI documents 422 for validation errors; this API answers 400 with ErrorBody instead."""
     if app.openapi_schema:
         return app.openapi_schema
-    schema = FastAPI.openapi(app)
-    for path_item in schema.get("paths", {}).values():
-        for operation in path_item.values():
-            responses = operation.get("responses", {})
-            if responses.pop("422", None) is not None and "400" not in responses:
-                responses["400"] = openapi_error_response(400)
-    components = schema.get("components", {}).get("schemas", {})
-    for unused in ("HTTPValidationError", "ValidationError"):
-        components.pop(unused, None)
+    schema = polish_openapi(FastAPI.openapi(app))
+    # Keep operations in registration order. FastAPI's PathItem model always emits `get` before
+    # `post` on a shared path, which would put "list" before "create" in Swagger.
+    paths: dict[str, dict[str, Any]] = {}
+    for ctx in iter_route_contexts(app.routes):
+        route = ctx.original_route
+        if isinstance(route, APIRoute) and route.include_in_schema and ctx.path_format:
+            for method in sorted(route.methods or ()):
+                op = schema["paths"].get(ctx.path_format, {}).get(method.lower())
+                if op is not None:
+                    paths.setdefault(ctx.path_format, {})[method.lower()] = op
+    schema["paths"] = paths
     demo = getattr(app.state, "demo", None)
-    if demo is not None and "BookingRequestIn" in components:
+    components = schema["components"]["schemas"]
+    if demo is not None and "BookingRequest" in components:
         # Seeded memory mode: make "Try it out" on POST /bookings work without editing ids.
         ids = {"companion_id": demo.by_label("companion").user_id, "listing_id": demo.listing_id}
-        target = components["BookingRequestIn"]
+        target = components["BookingRequest"]
         target["examples"] = [{**example, **ids} for example in target.get("examples", [])]
     app.openapi_schema = schema
     return schema
@@ -100,17 +104,22 @@ def create_app() -> FastAPI:
         version="0.1.0",
         summary="Companion onboarding, bookings, payments and payouts.",
         description=API_DESCRIPTION,
-        openapi_tags=OPENAPI_TAGS,
+        openapi_tags=openapi_tags(include_dev=settings.dev_tools_enabled),
+        generate_unique_id_function=operation_id,
         lifespan=lifespan,
         openapi_url=None if settings.is_production else "/api/v1/openapi.json",
         docs_url=None if settings.is_production else "/api/v1/docs",
         redoc_url=None,
         swagger_ui_parameters={
+            "docExpansion": "none",  # everything collapsed
+            "filter": True,  # search box
             "persistAuthorization": True,
             "displayRequestDuration": True,
             "tryItOutEnabled": True,
-            "docExpansion": "none",
-            "filter": True,
+            "defaultModelsExpandDepth": -1,  # hide the schema list at the bottom
+            # null = keep the server's order: tags as in openapi_tags, operations as registered
+            "operationsSorter": None,
+            "tagsSorter": None,
         },
     )
     app.openapi = lambda: _openapi(app)  # type: ignore[method-assign]

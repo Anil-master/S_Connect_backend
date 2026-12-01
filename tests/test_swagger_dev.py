@@ -69,15 +69,9 @@ async def test_openapi_documents_every_operation(dev_client: httpx.AsyncClient) 
     assert r.status_code == 200
     spec = r.json()
     assert "BearerAuth" in spec["components"]["securitySchemes"]
-    assert {t["name"] for t in spec["tags"]} >= {
-        "auth",
-        "identity",
-        "companions",
-        "bookings",
-        "payments",
-        "admin",
-        "dev",
-    }
+    assert {"Auth", "Bookings", "Dev Tools"} <= {
+        t["name"] for t in spec["tags"]
+    }  # full check: test_openapi_docs
     assert not [p for p in spec["paths"] if "webhooks" in p], "webhook routes must stay hidden"
 
     problems: list[str] = []
@@ -180,6 +174,24 @@ async def test_seed_is_idempotent(c: Container) -> None:
     assert [u.created for u in second.users] == [False, False, False]
     assert [u.user_id for u in second.users] == [u.user_id for u in first.users]
     assert second.listing_id == first.listing_id
+    assert len(first.search_companions) == 6 and all(u.created for u in first.search_companions)
+    assert not any(u.created for u in second.search_companions)
+
+
+async def test_seeded_jaipur_companions_are_searchable(c: Container) -> None:
+    from app.dev.seed import JAIPUR
+    from app.modules.companions.service import SearchParams
+
+    await seed(c)
+    page = await c.companion_service.search(
+        None, SearchParams(lat=JAIPUR[0], lng=JAIPUR[1], radius_km=50, limit=50)
+    )
+    assert len(page.items) == 7  # Meera + 6 search companions
+    distances = [card.distance_km or 0 for card in page.items]
+    assert distances == sorted(distances) and distances[0] <= 1 and 20 <= distances[-1] <= 25
+    prices = sorted(card.from_price_paise for card in page.items)
+    assert prices[0] == 30_000 and prices[-1] == 150_000
+    assert len((await c.companion_service.search(None, SearchParams(city="jaipur", limit=50))).items) == 7
 
 
 # ---------------------------------------------------------------- (c) full flow over HTTP

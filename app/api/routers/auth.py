@@ -3,23 +3,22 @@ from __future__ import annotations
 from fastapi import APIRouter, status
 
 from app.api.deps import ContainerDep
-from app.api.docs import errors
+from app.api.docs import Tag, doc, errors
 from app.api.schemas import RefreshIn, SendOtpIn, TokensOut, VerifyOtpIn
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+router = APIRouter(prefix="/auth", tags=[Tag.AUTH])
 
 
 @router.post(
     "/send-otp",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Send a sign-in OTP by SMS",
-    description=(
-        "**Who:** public. Sends a 6-digit OTP to the phone (valid 5 minutes). Works for new and existing "
-        "users; the account is created on first successful verify. **Limits:** one OTP per 30 seconds and "
-        "5 per hour per phone (`429`). **Locally** the fake SMS provider records the code: read it with "
-        "`GET /api/v1/dev/otp/{phone}`."
+    summary="[Public] Send a sign-in OTP",
+    description=doc(
+        "anyone with an Indian mobile number; new numbers get an account on first verify.",
+        "at most one OTP per 30 seconds and 5 per hour per phone.",
+        "a 6-digit OTP valid for 5 minutes is sent by SMS (locally: `GET /dev/otp/{phone}`).",
     ),
-    responses=errors(400, 429),
+    responses=errors(400, 429, why={429: "OTP sent too recently or too often (`RATE_LIMITED`)"}),
 )
 async def send_otp(body: SendOtpIn, c: ContainerDep) -> None:
     await c.auth.send_otp(body.phone)
@@ -28,14 +27,23 @@ async def send_otp(body: SendOtpIn, c: ContainerDep) -> None:
 @router.post(
     "/verify-otp",
     response_model=TokensOut,
-    summary="Verify the OTP and get tokens",
-    description=(
-        "**Who:** public. Checks the latest OTP for the phone (5 attempts). On success, creates the user "
-        "if new and returns an access token (15 min) and a refresh token (30 days). **Next:** click "
-        "**Authorize** and paste `access_token`. Wrong or expired code → `401`; too many attempts → `429`; "
-        "suspended account → `403`."
+    summary="[Public] Verify OTP and sign in",
+    description=doc(
+        "the phone that received the OTP.",
+        "within 5 minutes of sending, at most 5 attempts; the account must not be suspended.",
+        "the user is created if new; returns an access token (15 min) and a refresh token (30 days).",
     ),
-    responses=errors(400, 401, 403, 429),
+    responses=errors(
+        400,
+        401,
+        403,
+        429,
+        why={
+            401: "Wrong or expired code (`UNAUTHORIZED`)",
+            403: "Account is suspended (`FORBIDDEN`)",
+            429: "Too many wrong codes (`RATE_LIMITED`)",
+        },
+    ),
 )
 async def verify_otp(body: VerifyOtpIn, c: ContainerDep) -> TokensOut:
     user, tokens = await c.auth.verify_otp(body.phone, body.code)
@@ -51,15 +59,17 @@ async def verify_otp(body: VerifyOtpIn, c: ContainerDep) -> TokensOut:
 @router.post(
     "/refresh",
     response_model=TokensOut,
-    summary="Exchange a refresh token for new tokens",
-    description=(
-        "**Who:** holder of a refresh token (no bearer needed). Rotates the refresh token: the old one "
-        "stops working. Re-using an already rotated token revokes the whole session (`401`). Use this "
-        "after staff roles change so the new access token carries them."
+    summary="[User] Refresh the access token",
+    description=doc(
+        "a signed-in user with a refresh token (no bearer token needed).",
+        "the refresh token is unused and not expired; re-using a rotated token ends the session.",
+        "new access and refresh tokens; the old refresh token stops working.",
     ),
-    responses=errors(400, 401),
+    responses=errors(
+        400, 401, why={401: "Refresh token is invalid, expired or already used (`UNAUTHORIZED`)"}
+    ),
 )
-async def refresh(body: RefreshIn, c: ContainerDep) -> TokensOut:
+async def refresh_tokens(body: RefreshIn, c: ContainerDep) -> TokensOut:
     tokens = await c.auth.refresh(body.refresh_token)
     claims = c.auth.decode_access(tokens.access_token)
     user = await c.users.get(claims.user_id)
@@ -75,11 +85,11 @@ async def refresh(body: RefreshIn, c: ContainerDep) -> TokensOut:
 @router.post(
     "/logout",
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Sign out (revoke the session)",
-    description=(
-        "**Who:** holder of a refresh token. Revokes this refresh token and every token rotated from it. "
-        "Already issued access tokens stay valid until they expire (max 15 minutes). Unknown tokens are "
-        "ignored (still `204`)."
+    summary="[User] Sign out",
+    description=doc(
+        "a signed-in user with a refresh token.",
+        "any time; unknown tokens are ignored.",
+        "this session's refresh tokens are revoked; access tokens expire within 15 minutes.",
     ),
     responses=errors(400),
 )

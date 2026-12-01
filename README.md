@@ -43,6 +43,9 @@ Open **http://127.0.0.1:8000/api/v1/docs**. The terminal prints the seeded users
 | `+919000000001` | Verified customer |
 | `+919000000002` | Approved companion: ₹500/h `food_coffee` listing, 10:00-20:00 IST for 7 days, payout account linked |
 | `+919000000003` | `super_admin` (passes every staff role check) |
+| `+919000000011` - `16` | Six more approved Jaipur companions for search: ₹300-₹1,500/h, 1.5-24 km from the centre, various activities and languages; three are available only on odd days from today |
+
+**Search:** `GET /companions/search?lat=26.9124&lng=75.7873&radius_km=50` (no sign-in needed).
 
 Everything lives in memory and is re-created on every restart (and on every `--reload`), so
 ids change. Real SMS, KYC and Razorpay are never called; the **dev** endpoints stand in for them.

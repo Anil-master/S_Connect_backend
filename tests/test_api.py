@@ -119,3 +119,34 @@ async def test_companion_onboarding_over_http(client, world: World) -> None:  # 
     assert r.status_code == 200, r.text
     r = await client.get(f"/api/v1/companions/{user.id}")
     assert r.status_code == 200 and r.json()["display_name"] == "Meera"
+
+
+async def test_search_without_sign_in_returns_cards_without_coordinates(  # type: ignore[no-untyped-def]
+    client, world: World
+) -> None:
+    from app.modules.companions.service import fuzz_location
+
+    profile = await world.c.companions.get_profile(world.companion.id)
+    assert profile
+    profile.content.display_name, profile.content.city = "Asha", "Jaipur"
+    profile.content.photo_refs = ["p/asha-1.jpg", "p/asha-2.jpg"]
+    profile.approx_location = fuzz_location(26.9124, 75.7873, world.c.policy.location_fuzz_degrees)
+    await world.c.companions.save_profile(profile)
+
+    r = await client.get("/api/v1/companions/search", params={"lat": 26.95, "lng": 75.80, "radius_km": 10})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["next_cursor"] is None and len(body["items"]) == 1
+    card = body["items"][0]
+    assert card["companion_id"] == world.companion.id and card["photo_ref"] == "p/asha-1.jpg"
+    assert card["from_price_paise"] == 50_000 and card["distance_km"] % 0.5 == 0
+    for leaked in ("approx_location", "coordinates", "lat", "lng", "bio", "listings", "26.915", "75.785"):
+        assert leaked not in r.text
+
+    r = await client.get("/api/v1/companions/search", params={"city": "JAIPUR"})
+    assert r.status_code == 200 and r.json()["items"][0]["distance_km"] is None
+
+    r = await client.get("/api/v1/companions/search", params={"activity": "food_coffee"})
+    assert r.status_code == 400 and r.json()["code"] == "VALIDATION_ERROR"
+    r = await client.get("/api/v1/companions/search", params={"city": "Jaipur", "radius_km": 99})
+    assert r.status_code == 400 and r.json()["code"] == "VALIDATION_ERROR"

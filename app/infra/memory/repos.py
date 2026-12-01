@@ -8,7 +8,20 @@ from datetime import datetime
 from app.core.errors import AppError, ErrorCode
 from app.modules.auth.models import OtpChallenge, RefreshToken, User
 from app.modules.bookings.models import SLOT_HOLDING, Booking, BookingEvent, BookingStatus
-from app.modules.companions.models import ApprovalStatus, AvailabilityWindow, CompanionProfile, Listing
+from app.modules.companions.models import (
+    NO_APPROVAL_TIME,
+    ApprovalStatus,
+    AvailabilityWindow,
+    CompanionProfile,
+    Listing,
+    SearchHit,
+    SearchQuery,
+    haversine_m,
+    order_key,
+    per_hour_paise,
+    rounded_distance_km,
+    sort_value,
+)
 from app.modules.payments.models import LedgerTransaction, Payment, PaymentStatus, Refund
 from app.modules.payouts.service import Payout, PayoutStatus
 
@@ -141,6 +154,50 @@ class MemoryCompanions:
 
     async def is_blocked(self, user_a: str, user_b: str) -> bool:
         return (user_a, user_b) in self.blocks or (user_b, user_a) in self.blocks
+
+    async def blocked_ids(self, user_id: str) -> set[str]:
+        return {b if a == user_id else a for a, b in self.blocks if user_id in (a, b)}
+
+    async def search(self, query: SearchQuery) -> list[SearchHit]:
+        hits = [hit for p in self.profiles.values() if (hit := self._search_hit(p, query)) is not None]
+        key = {id(h): order_key(query.sort, sort_value(h, query.sort), h.profile.user_id) for h in hits}
+        if query.after is not None:
+            start = order_key(query.sort, query.after.value, query.after.companion_id)
+            hits = [h for h in hits if key[id(h)] > start]
+        hits.sort(key=lambda h: key[id(h)])
+        return hits[: query.limit]
+
+    def _search_hit(self, p: CompanionProfile, q: SearchQuery) -> SearchHit | None:
+        if p.approval_status is not ApprovalStatus.APPROVED or p.user_id in q.exclude_ids:
+            return None
+        distance_km: float | None = None
+        if q.near is not None:
+            if p.approx_location is None:
+                return None
+            lng, lat = p.approx_location.coordinates
+            metres = haversine_m(q.near, (lat, lng))
+            if metres > q.radius_km * 1000:
+                return None
+            distance_km = rounded_distance_km(metres)
+        elif q.city is None or p.content.city.lower() != q.city.lower():
+            return None
+        if q.language and q.language.lower() not in {x.lower() for x in p.content.languages}:
+            return None
+        listings = [x for x in self.listings.values() if x.companion_id == p.user_id and x.active]
+        if not listings or (q.activity and all(x.category != q.activity for x in listings)):
+            return None
+        price = min(per_hour_paise(x) for x in listings)
+        if (q.min_price_paise is not None and price < q.min_price_paise) or (
+            q.max_price_paise is not None and price > q.max_price_paise
+        ):
+            return None
+        return SearchHit(
+            profile=p.model_copy(deep=True),
+            from_price_paise=price,
+            listing_count=len(listings),
+            distance_km=distance_km,
+            approved_at=p.decided_at or NO_APPROVAL_TIME,
+        )
 
     async def linked_account_id(self, companion_id: str) -> str | None:
         return self.linked.get(companion_id)

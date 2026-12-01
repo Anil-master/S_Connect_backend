@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, status
@@ -9,7 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.api.deps import ClaimsDep, ContainerDep, bearer_scheme
-from app.api.docs import errors
+from app.api.docs import Tag, doc, errors
 from app.api.schemas import In, ist_example
 from app.core.errors import AppError
 from app.modules.companions.models import (
@@ -20,13 +21,18 @@ from app.modules.companions.models import (
     ListingType,
     ProfileContent,
     RequestPreferences,
+    SearchSort,
 )
-from app.modules.companions.service import FreeSlot, ListingInput, PublicProfile
+from app.modules.companions.service import (
+    FreeSlot,
+    ListingInput,
+    PublicProfile,
+    SearchPage,
+    SearchParams,
+)
 
-router = APIRouter(tags=["companions"])
+router = APIRouter()
 
-APPLICANT = errors(400, 401, 403, 404, 409)
-LIVE_COMPANION = errors(400, 401, 403, 404, 409)
 CATEGORIES = (
     "food_coffee, walk_park, movie, shopping, sports_fitness, museum_culture, events_concerts, "
     "city_tour, games_hobbies"
@@ -36,6 +42,7 @@ CATEGORIES = (
 # ---------------------------------------------------------------- inputs
 class ContentIn(In, ProfileContent):
     model_config = ConfigDict(
+        title="ProfileContentUpdate",
         json_schema_extra={
             "examples": [
                 {
@@ -49,7 +56,7 @@ class ContentIn(In, ProfileContent):
                     "photo_refs": ["uploads/meera-1.jpg"],
                 }
             ]
-        }
+        },
     )
 
     display_name: str = Field(max_length=40, description="Shown to customers. No contact details.")
@@ -74,6 +81,8 @@ class ContentIn(In, ProfileContent):
 
 
 class LocationIn(In):
+    model_config = ConfigDict(title="LocationUpdate")
+
     lat: float = Field(
         ge=-90, le=90, description="Latitude (stored fuzzed to a ~1 km grid)", examples=[26.9124]
     )
@@ -81,6 +90,8 @@ class LocationIn(In):
 
 
 class ConsentsIn(In):
+    model_config = ConfigDict(title="PolicyAcceptance")
+
     keys: list[str] = Field(
         min_length=1,
         max_length=10,
@@ -100,6 +111,7 @@ class ConsentsIn(In):
 
 class ListingIn(In, ListingInput):
     model_config = ConfigDict(
+        title="ListingCreate",
         json_schema_extra={
             "examples": [
                 {
@@ -112,7 +124,7 @@ class ListingIn(In, ListingInput):
                     "exclusions": ["Food and drinks (each pays their own)"],
                 }
             ]
-        }
+        },
     )
 
     category: str = Field(
@@ -134,13 +146,15 @@ class ListingIn(In, ListingInput):
 
 
 class ActiveIn(In):
+    model_config = ConfigDict(title="ListingActiveUpdate")
+
     active: bool = Field(description="false hides the listing from new requests", examples=[False])
 
 
 class WindowIn(In):
-    start_at: AwareDatetime = Field(
-        description="ISO 8601 with offset; in the future", examples=[ist_example(1, 10)]
-    )
+    model_config = ConfigDict(title="AvailabilityWindowCreate")
+
+    start_at: AwareDatetime = Field(description="Window start, in the future", examples=[ist_example(1, 10)])
     end_at: AwareDatetime = Field(
         description="At least 60 minutes after start, at most 16 h long, within 60 days",
         examples=[ist_example(1, 20)],
@@ -148,6 +162,8 @@ class WindowIn(In):
 
 
 class SettingsIn(In):
+    model_config = ConfigDict(title="RequestSettingsUpdate")
+
     request_preferences: RequestPreferences = Field(
         description="Who may send you requests",
         examples=[{"verified_customers_only": True, "min_customer_completed_bookings": 0}],
@@ -159,6 +175,8 @@ class SettingsIn(In):
 
 class ApplicationOut(BaseModel):
     """What the applicant sees. Internal reviewer flags and staff ids are not exposed."""
+
+    model_config = ConfigDict(title="CompanionApplication")
 
     user_id: str
     approval_status: ApprovalStatus
@@ -194,13 +212,15 @@ def _app_out(c: ContainerDep, p: CompanionProfile) -> ApplicationOut:
 # ---------------------------------------------------------------- application (signed-in user)
 @router.post(
     "/companion-applications",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Start a companion application",
-    description=(
-        "**Who:** any signed-in, active user. Creates a `DRAFT` application, or returns the existing one "
-        "(idempotent). `missing` lists what is needed before submitting."
+    summary="[User] Start a companion application",
+    description=doc(
+        "any signed-in user with an active account.",
+        "any time; returns the existing application if you have one.",
+        "a `DRAFT` application; `missing` lists what is still needed.",
     ),
-    responses=errors(401, 403),
+    responses=errors(401, 403, why={403: "Account is not active (`FORBIDDEN`)"}),
 )
 async def start_application(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.get_or_create_application(claims.user_id))
@@ -208,160 +228,202 @@ async def start_application(claims: ClaimsDep, c: ContainerDep) -> ApplicationOu
 
 @router.get(
     "/companion-applications/me",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Get my companion application",
-    description=(
-        "**Who:** any signed-in user. Returns your application/profile with its status and checklist; "
-        "creates a `DRAFT` if you have none."
+    summary="[User] Get my application",
+    description=doc(
+        "any signed-in user with an active account.",
+        "any time.",
+        "your application with its status and `missing` checklist (a `DRAFT` is created if you have none).",
     ),
-    responses=errors(401, 403),
+    responses=errors(401, 403, why={403: "Account is not active (`FORBIDDEN`)"}),
 )
-async def my_application(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def get_my_application(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.get_or_create_application(claims.user_id))
 
 
 @router.put(
     "/companion-applications/me/content",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Update profile content",
-    description=(
-        "**Who:** the applicant/companion. In `DRAFT` or `MORE_INFO_REQUIRED` the content is replaced. "
-        "When `APPROVED`/`PAUSED` it goes to `pending_content` and stays hidden until staff approve it. "
-        "Locked while `SUBMITTED` (`409`). Text with contact details or prohibited services → `400` with "
-        "`details.problems`."
+    summary="[Applicant] Update profile content",
+    description=doc(
+        "the applicant or companion.",
+        "`DRAFT` or `MORE_INFO_REQUIRED`, or a live profile; locked while `SUBMITTED`.",
+        "content saved; on a live profile it waits in `pending_content` for staff review.",
     ),
-    responses=APPLICANT,
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why={
+            400: "Invalid content, e.g. contact details (`VALIDATION_ERROR`, see `details.problems`)",
+            403: "Profile cannot be edited (`FORBIDDEN`)",
+            409: "Locked while under review (`INVALID_STATE`)",
+        },
+    ),
 )
-async def update_content(body: ContentIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def update_profile_content(body: ContentIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     content = ProfileContent(**body.model_dump())
     return _app_out(c, await c.companion_service.update_content(claims.user_id, content))
 
 
 @router.put(
     "/companion-applications/me/location",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Set approximate location",
-    description=(
-        "**Who:** the applicant/companion. Stores the point snapped to a ~1 km grid; the exact location "
-        "is never stored. Not allowed while `SUBMITTED`, `REJECTED` or `SUSPENDED` (`409`)."
+    summary="[Applicant] Set approximate location",
+    description=doc(
+        "the applicant or companion.",
+        "not `SUBMITTED`, `REJECTED` or `SUSPENDED`; the point must be in India.",
+        "location stored snapped to a ~1 km grid; the exact point is never stored.",
     ),
-    responses=APPLICANT,
+    responses=errors(
+        400, 401, 404, 409, why={409: "Location cannot be changed in this status (`INVALID_STATE`)"}
+    ),
 )
-async def set_location(body: LocationIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def set_approx_location(body: LocationIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.set_location(claims.user_id, body.lat, body.lng))
 
 
 @router.post(
     "/companion-applications/me/consents",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Accept companion policies",
-    description=(
-        "**Who:** the applicant/companion. Records acceptance of the current version of each listed "
-        "policy with a timestamp. All five are required before submitting. Unknown key → `400`."
+    summary="[Applicant] Accept companion policies",
+    description=doc(
+        "the applicant or companion.",
+        "any time; all five policies are needed before submitting.",
+        "acceptance of each policy's current version is recorded with a timestamp.",
     ),
-    responses=APPLICANT,
+    responses=errors(400, 401, 404),
 )
-async def accept_consents(body: ConsentsIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def accept_policies(body: ConsentsIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.accept_consents(claims.user_id, body.keys))
 
 
 @router.post(
     "/companion-applications/me/submit",
+    tags=[Tag.BECOME_COMPANION],
     response_model=ApplicationOut,
-    summary="Submit the application for review",
-    description=(
-        "**Who:** the applicant. **Requires** `DRAFT` or `MORE_INFO_REQUIRED` (`409` otherwise) and an "
-        "empty `missing` list, including identity verification (`400` with `details.missing`). Locally, "
-        "verify identity with `POST /api/v1/dev/users/{user_id}/verify-companion-identity`. "
-        "**Side effect:** → `SUBMITTED`; appears in the staff review queue."
+    summary="[Applicant] Submit application for review",
+    description=doc(
+        "the applicant.",
+        "`DRAFT` or `MORE_INFO_REQUIRED` and `missing` is empty, including the identity check "
+        "(locally: `POST /dev/users/{user_id}/verify-companion-identity`).",
+        "`SUBMITTED`; the application appears in the staff review queue.",
     ),
-    responses=APPLICANT,
+    responses=errors(
+        400,
+        401,
+        404,
+        409,
+        why={
+            400: "Application is incomplete (`VALIDATION_ERROR`, see `details.missing`)",
+            409: "Not `DRAFT` or `MORE_INFO_REQUIRED` (`INVALID_STATE`)",
+        },
+    ),
 )
-async def submit(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def submit_application(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.submit(claims.user_id))
 
 
 # ---------------------------------------------------------------- approved companion
 @router.post(
     "/companions/me/pause",
+    tags=[Tag.COMPANION_PROFILE],
     response_model=ApplicationOut,
-    summary="Pause my profile",
-    description=(
-        "**Who:** an approved companion. **Requires** `APPROVED`. **Side effect:** → `PAUSED`; the public "
-        "profile is hidden and no new requests can be made. Existing bookings are unaffected."
+    summary="[Companion] Pause my profile",
+    description=doc(
+        "an approved companion.",
+        "`APPROVED`.",
+        "`PAUSED`: hidden from search and new requests; existing bookings are unaffected.",
     ),
-    responses=LIVE_COMPANION,
+    responses=errors(401, 404, 409, why={409: "Profile is not `APPROVED` (`INVALID_STATE`)"}),
 )
-async def pause(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def pause_profile(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.pause(claims.user_id))
 
 
 @router.post(
     "/companions/me/resume",
+    tags=[Tag.COMPANION_PROFILE],
     response_model=ApplicationOut,
-    summary="Resume my profile",
-    description="**Who:** a paused companion. **Requires** `PAUSED`. **Side effect:** → `APPROVED`.",
-    responses=LIVE_COMPANION,
+    summary="[Companion] Resume my profile",
+    description=doc("a paused companion.", "`PAUSED`.", "`APPROVED`: visible and bookable again."),
+    responses=errors(401, 404, 409, why={409: "Profile is not `PAUSED` (`INVALID_STATE`)"}),
 )
-async def resume(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def resume_profile(claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     return _app_out(c, await c.companion_service.resume(claims.user_id))
 
 
 @router.put(
     "/companions/me/settings",
+    tags=[Tag.COMPANION_PROFILE],
     response_model=ApplicationOut,
-    summary="Update request settings",
-    description=(
-        "**Who:** an approved or paused companion (`409` before approval). Sets who may send requests "
-        "(minimum completed bookings 0-20) and whether live location is required during meetups."
+    summary="[Companion] Update request settings",
+    description=doc(
+        "an approved or paused companion.",
+        "`APPROVED` or `PAUSED`; minimum completed bookings 0-20.",
+        "who may send requests, and whether live location is required, are saved.",
     ),
-    responses=LIVE_COMPANION,
+    responses=errors(400, 401, 404, 409, why={409: "Profile is not approved yet (`INVALID_STATE`)"}),
 )
-async def settings(body: SettingsIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
+async def update_request_settings(body: SettingsIn, claims: ClaimsDep, c: ContainerDep) -> ApplicationOut:
     p = await c.companion_service.set_request_settings(
         claims.user_id, body.request_preferences, body.location_required
     )
     return _app_out(c, p)
 
 
-@router.get(
-    "/companions/me/listings",
-    response_model=list[Listing],
-    summary="List my listings",
-    description="**Who:** any signed-in user (empty for non-companions). Active and inactive listings.",
-    responses=errors(401),
-)
-async def my_listings(claims: ClaimsDep, c: ContainerDep) -> list[Listing]:
-    return await c.companion_service.my_listings(claims.user_id)
-
-
 @router.post(
     "/companions/me/listings",
+    tags=[Tag.COMPANION_LISTINGS],
     status_code=status.HTTP_201_CREATED,
     response_model=Listing,
-    summary="Create a listing",
-    description=(
-        "**Who:** an approved or paused companion (`403` before approval). Category must be one of your "
-        "profile activities; hourly rate ₹200-₹10,000/h; packages 60-480 min. Text is checked for contact "
-        "details and prohibited services (`400`). **Side effect:** active listing customers can book."
+    summary="[Companion] Create a listing",
+    description=doc(
+        "an approved or paused companion.",
+        "category is one of your profile activities; ₹200-₹10,000 per hour; packages 60-480 minutes.",
+        "an active listing customers can book.",
     ),
-    responses=LIVE_COMPANION,
+    responses=errors(400, 401, 403, 404, why={403: "Profile is not approved (`FORBIDDEN`)"}),
 )
 async def create_listing(body: ListingIn, claims: ClaimsDep, c: ContainerDep) -> Listing:
     return await c.companion_service.create_listing(claims.user_id, ListingInput(**body.model_dump()))
 
 
+@router.get(
+    "/companions/me/listings",
+    tags=[Tag.COMPANION_LISTINGS],
+    response_model=list[Listing],
+    summary="[Companion] List my listings",
+    description=doc(
+        "any signed-in user (empty for non-companions).",
+        "any time.",
+        "your active and inactive listings; nothing changes.",
+    ),
+    responses=errors(401),
+)
+async def list_my_listings(claims: ClaimsDep, c: ContainerDep) -> list[Listing]:
+    return await c.companion_service.my_listings(claims.user_id)
+
+
 @router.put(
     "/companions/me/listings/{listing_id}",
+    tags=[Tag.COMPANION_LISTINGS],
     response_model=Listing,
-    summary="Replace a listing",
-    description=(
-        "**Who:** the listing's companion (approved or paused). Same rules as create. Existing bookings "
-        "keep the price they were made with; only new requests see the change."
+    summary="[Companion] Replace a listing",
+    description=doc(
+        "the listing's companion (approved or paused).",
+        "same rules as creating a listing.",
+        "listing replaced; existing bookings keep the price they were made with.",
     ),
-    responses=LIVE_COMPANION,
+    responses=errors(400, 401, 403, 404, why={403: "Profile is not approved (`FORBIDDEN`)"}),
 )
-async def update_listing(listing_id: str, body: ListingIn, claims: ClaimsDep, c: ContainerDep) -> Listing:
+async def replace_listing(listing_id: str, body: ListingIn, claims: ClaimsDep, c: ContainerDep) -> Listing:
     return await c.companion_service.update_listing(
         claims.user_id, listing_id, ListingInput(**body.model_dump())
     )
@@ -369,69 +431,80 @@ async def update_listing(listing_id: str, body: ListingIn, claims: ClaimsDep, c:
 
 @router.patch(
     "/companions/me/listings/{listing_id}",
+    tags=[Tag.COMPANION_LISTINGS],
     response_model=Listing,
-    summary="Activate or deactivate a listing",
-    description=(
-        "**Who:** the listing's companion (approved or paused). Inactive listings cannot be requested; "
-        "existing bookings are unaffected."
+    summary="[Companion] Activate or deactivate listing",
+    description=doc(
+        "the listing's companion.",
+        "any time.",
+        "inactive listings cannot be requested; existing bookings are unaffected.",
     ),
-    responses=LIVE_COMPANION,
+    responses=errors(400, 401, 404),
 )
 async def set_listing_active(listing_id: str, body: ActiveIn, claims: ClaimsDep, c: ContainerDep) -> Listing:
     return await c.companion_service.set_listing_active(claims.user_id, listing_id, body.active)
 
 
-StartQ = Annotated[
-    AwareDatetime, Query(description="Range start, ISO 8601 with offset", examples=[ist_example(0, 0)])
-]
+@router.post(
+    "/companions/me/availability",
+    tags=[Tag.COMPANION_AVAILABILITY],
+    status_code=status.HTTP_201_CREATED,
+    response_model=AvailabilityWindow,
+    summary="[Companion] Add availability window",
+    description=doc(
+        "an approved or paused companion.",
+        "in the future, within 60 days, 1-16 hours long, not overlapping another window.",
+        "customers can request bookings inside the window.",
+    ),
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why={403: "Profile is not approved (`FORBIDDEN`)", 409: "Overlaps another window (`CONFLICT`)"},
+    ),
+)
+async def add_availability_window(body: WindowIn, claims: ClaimsDep, c: ContainerDep) -> AvailabilityWindow:
+    return await c.companion_service.add_window(claims.user_id, body.start_at, body.end_at)
+
+
+StartQ = Annotated[AwareDatetime, Query(description="Range start", examples=[ist_example(0, 0)])]
 EndQ = Annotated[
     AwareDatetime,
-    Query(
-        description="Range end, ISO 8601 with offset (max 31 days after start)", examples=[ist_example(7, 0)]
-    ),
+    Query(description="Range end (max 31 days after start)", examples=[ist_example(7, 0)]),
 ]
 
 
 @router.get(
     "/companions/me/availability",
+    tags=[Tag.COMPANION_AVAILABILITY],
     response_model=list[AvailabilityWindow],
-    summary="List my availability windows",
-    description="**Who:** any signed-in user (empty for non-companions). Windows overlapping the range.",
+    summary="[Companion] List my availability windows",
+    description=doc(
+        "any signed-in user (empty for non-companions).",
+        "range `start`-`end`.",
+        "your windows overlapping the range; nothing changes.",
+    ),
     responses=errors(400, 401),
 )
-async def my_availability(
+async def list_my_availability(
     claims: ClaimsDep, c: ContainerDep, start: StartQ, end: EndQ
 ) -> list[AvailabilityWindow]:
     return await c.companion_service.my_windows(claims.user_id, start, end)
 
 
-@router.post(
-    "/companions/me/availability",
-    status_code=status.HTTP_201_CREATED,
-    response_model=AvailabilityWindow,
-    summary="Add an availability window",
-    description=(
-        "**Who:** an approved or paused companion. Window must be in the future, within 60 days, at least "
-        "60 minutes and at most 16 hours long (`400`), and not overlap another window (`409`). "
-        "**Side effect:** customers can request bookings inside it."
-    ),
-    responses=LIVE_COMPANION,
-)
-async def add_window(body: WindowIn, claims: ClaimsDep, c: ContainerDep) -> AvailabilityWindow:
-    return await c.companion_service.add_window(claims.user_id, body.start_at, body.end_at)
-
-
 @router.delete(
     "/companions/me/availability/{window_id}",
+    tags=[Tag.COMPANION_AVAILABILITY],
     status_code=status.HTTP_204_NO_CONTENT,
-    summary="Remove an availability window",
-    description=(
-        "**Who:** the window's companion. Refused with `409` if a booking that holds the slot falls "
-        "inside it (cancel that booking first)."
+    summary="[Companion] Remove availability window",
+    description=doc(
+        "the window's companion.", "no booking holds a slot inside the window.", "the window is removed."
     ),
-    responses=errors(401, 404, 409),
+    responses=errors(401, 404, 409, why={409: "A booking holds a slot in this window (`CONFLICT`)"}),
 )
-async def remove_window(window_id: str, claims: ClaimsDep, c: ContainerDep) -> None:
+async def remove_availability_window(window_id: str, claims: ClaimsDep, c: ContainerDep) -> None:
     await c.companion_service.remove_window(claims.user_id, window_id)
 
 
@@ -448,17 +521,108 @@ async def optional_viewer(
         return None
 
 
+LatQ = Annotated[
+    float | None, Query(ge=-90, le=90, description="Latitude of the search point", examples=[26.9124])
+]
+LngQ = Annotated[
+    float | None, Query(ge=-180, le=180, description="Longitude of the search point", examples=[75.7873])
+]
+
+
+@router.get(
+    "/companions/search",
+    tags=[Tag.DISCOVER],
+    response_model=SearchPage,
+    summary="[Public] Search companions",
+    description=doc(
+        "anyone; signed-in viewers never see themselves or users blocked either way.",
+        "`lat` + `lng` (within `radius_km`) or `city` is given.",
+        "`APPROVED` companions with an active listing, as summary cards without coordinates. "
+        "No paid boosting: ordered exactly by `sort`, then `companion_id`.",
+    ),
+    responses=errors(
+        400, why={400: "Neither `lat`+`lng` nor `city`, or another invalid filter (`VALIDATION_ERROR`)"}
+    ),
+)
+async def search_companions(
+    c: ContainerDep,
+    viewer: Annotated[str | None, Depends(optional_viewer)],
+    lat: LatQ = None,
+    lng: LngQ = None,
+    radius_km: Annotated[
+        float, Query(ge=1, le=50, description="Search radius in km (only with lat/lng)", examples=[10])
+    ] = 10,
+    city: Annotated[
+        str | None,
+        Query(max_length=60, description="City, exact match ignoring case (used when lat/lng are not given)"),
+    ] = None,
+    activity: Annotated[
+        str | None,
+        Query(description=f"Has an active listing in this category: {CATEGORIES}", examples=["food_coffee"]),
+    ] = None,
+    min_price_paise: Annotated[
+        int | None,
+        Query(ge=0, description="Lowest `from_price_paise` (cheapest price per hour), e.g. 30000 = ₹300/h"),
+    ] = None,
+    max_price_paise: Annotated[
+        int | None,
+        Query(
+            ge=0, description="Highest `from_price_paise` (cheapest price per hour), e.g. 100000 = ₹1,000/h"
+        ),
+    ] = None,
+    language: Annotated[
+        str | None, Query(max_length=40, description="Spoken language, ignoring case", examples=["Hindi"])
+    ] = None,
+    available_on: Annotated[
+        date | None,
+        Query(description="YYYY-MM-DD (Asia/Kolkata): only companions with a bookable free slot that day"),
+    ] = None,
+    sort: Annotated[
+        SearchSort | None,
+        Query(
+            description="`distance` (nearest first; default with lat/lng), `price_low`, `price_high`, "
+            "`newest` (most recently approved; default for city). Ties: `companion_id`."
+        ),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=50, description="Results per page (1-50)")] = 20,
+    cursor: Annotated[
+        str | None,
+        Query(
+            max_length=512,
+            description="`next_cursor` from the previous page; keep the other parameters the same",
+        ),
+    ] = None,
+) -> SearchPage:
+    params = SearchParams(
+        lat=lat,
+        lng=lng,
+        radius_km=radius_km,
+        city=city,
+        activity=activity,
+        min_price_paise=min_price_paise,
+        max_price_paise=max_price_paise,
+        language=language,
+        available_on=available_on,
+        sort=sort,
+        limit=limit,
+        cursor=cursor,
+    )
+    return await c.companion_service.search(viewer, params)
+
+
 @router.get(
     "/companions/{companion_id}",
+    tags=[Tag.DISCOVER],
     response_model=PublicProfile,
-    summary="Get a companion's public profile",
-    description=(
-        "**Who:** public; sign-in optional (signed-in viewers who are blocked get `404`). Only `APPROVED` "
-        "companions are visible. Includes active listings and an approximate (fuzzed) location."
+    summary="[Public] Get a companion's profile",
+    description=doc(
+        "anyone; sign-in optional (blocked viewers get `404`).",
+        "companion is `APPROVED`.",
+        "public profile with active listings and a fuzzed location; nothing changes.",
     ),
     responses=errors(404),
 )
-async def public_profile(
+async def get_companion_profile(
     companion_id: str, c: ContainerDep, viewer: Annotated[str | None, Depends(optional_viewer)]
 ) -> PublicProfile:
     return await c.companion_service.public_profile(companion_id, viewer)
@@ -466,13 +630,15 @@ async def public_profile(
 
 @router.get(
     "/companions/{companion_id}/availability",
+    tags=[Tag.DISCOVER],
     response_model=list[FreeSlot],
-    summary="Get a companion's bookable free slots",
-    description=(
-        "**Who:** public. Availability windows minus time held by other bookings, starting no earlier "
-        "than 3 hours from now, only gaps of at least 60 minutes. Range up to 31 days (`400`)."
+    summary="[Public] List a companion's free slots",
+    description=doc(
+        "anyone.",
+        "companion is `APPROVED`; range up to 31 days.",
+        "bookable gaps of 60+ minutes starting 3+ hours from now; nothing changes.",
     ),
     responses=errors(400, 404),
 )
-async def free_slots(companion_id: str, c: ContainerDep, start: StartQ, end: EndQ) -> list[FreeSlot]:
+async def list_free_slots(companion_id: str, c: ContainerDep, start: StartQ, end: EndQ) -> list[FreeSlot]:
     return await c.companion_service.free_slots(companion_id, start, end)

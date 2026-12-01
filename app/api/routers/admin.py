@@ -5,17 +5,17 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from app.api.deps import ContainerDep, require_role
-from app.api.docs import STAFF
+from app.api.docs import STAFF_ERRORS, Tag, doc, errors
 from app.api.schemas import BookingOut, HoldIn, In, ResolveReviewIn, StatusOut, VerificationDecisionIn
 from app.modules.auth.models import Role
 from app.modules.auth.service import AccessClaims
 from app.modules.companions.models import ApprovalStatus, CompanionProfile
 from app.modules.payouts.service import Payout
 
-router = APIRouter(prefix="/admin", tags=["admin"])
+router = APIRouter(prefix="/admin")
 
 Support = Annotated[AccessClaims, Depends(require_role(Role.SUPPORT, Role.SAFETY))]
 Reviewer = Annotated[AccessClaims, Depends(require_role(Role.VERIFICATION_REVIEWER))]
@@ -29,88 +29,12 @@ async def _audit(c: ContainerDep, actor: str, action: str, target: str, reason: 
     )
 
 
-@router.post(
-    "/bookings/{booking_id}/resolve",
-    response_model=BookingOut,
-    summary="Resolve a disputed, no-show or safety-review booking",
-    description=(
-        "**Who:** staff with `support` or `safety` (or `super_admin`). **Requires** `DISPUTED`, "
-        "`NO_SHOW_REPORTED` or `UNDER_REVIEW` (`409`). Outcome `COMPLETED` or `CANCELLED`, plus a "
-        "customer refund in paise between 0 and the booking amount. **Side effects:** refund issued, "
-        "remainder settled to the companion payout, audit event written."
-    ),
-    responses=STAFF,
-)
-async def resolve_review(
-    booking_id: str, body: ResolveReviewIn, staff: Support, c: ContainerDep
-) -> BookingOut:
-    b = await c.bookings.resolve_review(
-        staff.user_id,
-        booking_id,
-        outcome=body.outcome,
-        customer_refund_paise=body.customer_refund_paise,
-        reason=body.reason,
-    )
-    await _audit(c, staff.user_id, "BOOKING_REVIEW_RESOLVED", booking_id, body.reason)
-    return BookingOut.of(b)
-
-
-@router.post(
-    "/customer-verifications/{user_id}/decision",
-    response_model=StatusOut,
-    summary="Decide a customer verification in manual review",
-    description=(
-        "**Who:** staff with `verification_reviewer` (or `super_admin`). **Requires** the customer's "
-        "status to be `MANUAL_REVIEW` (`409`). **Side effects:** → `VERIFIED` or `REJECTED`; audit event."
-    ),
-    responses=STAFF,
-)
-async def verification_decision(
-    user_id: str, body: VerificationDecisionIn, staff: Reviewer, c: ContainerDep
-) -> StatusOut:
-    user = await c.identity.reviewer_decision(user_id, body.approve)
-    await _audit(c, staff.user_id, "CUSTOMER_VERIFICATION_DECISION", user_id, body.reason)
-    return StatusOut(status=user.customer_verification.value)
-
-
-@router.post(
-    "/payouts/{payout_id}/hold",
-    response_model=Payout,
-    summary="Put a companion payout on hold",
-    description=(
-        "**Who:** staff with `finance` (or `super_admin`). **Requires** a payout that is not already paid "
-        "or processing (`409`). **Side effects:** → `ON_HOLD` with the reason; audit event. Payout ids are "
-        "`po_<booking_id>`."
-    ),
-    responses=STAFF,
-)
-async def hold_payout(payout_id: str, body: HoldIn, staff: Finance, c: ContainerDep) -> Payout:
-    p = await c.payouts.hold(payout_id, body.reason)
-    await _audit(c, staff.user_id, "PAYOUT_HOLD", payout_id, body.reason)
-    return p
-
-
-@router.post(
-    "/payouts/{payout_id}/release",
-    response_model=Payout,
-    summary="Release a held payout",
-    description=(
-        "**Who:** staff with `finance` (or `super_admin`). **Requires** `ON_HOLD`; payouts held for an "
-        "unverified payout account stay held until the account is verified (`409`). **Side effects:** "
-        "→ `ELIGIBLE` (sent by the next payout run); audit event."
-    ),
-    responses=STAFF,
-)
-async def release_payout(payout_id: str, body: HoldIn, staff: Finance, c: ContainerDep) -> Payout:
-    p = await c.payouts.release(payout_id)
-    await _audit(c, staff.user_id, "PAYOUT_RELEASE", payout_id, body.reason)
-    return p
-
-
 # ---------------------------------------------------------------- companion review (Tech Spec 6.3)
 class CompanionDecisionIn(In):
+    model_config = ConfigDict(title="ApplicationDecision")
+
     decision: ApprovalStatus = Field(
-        description="APPROVED, REJECTED or MORE_INFO_REQUIRED", examples=["APPROVED"]
+        description="APPROVED, REJECTED or MORE_INFO_REQUIRED", examples=["MORE_INFO_REQUIRED"]
     )
     notes: str = Field(
         default="",
@@ -121,7 +45,9 @@ class CompanionDecisionIn(In):
 
 
 class PendingChangesIn(In):
-    approve: bool = Field(description="true publishes the pending content", examples=[True])
+    model_config = ConfigDict(title="ProfileChangesDecision")
+
+    approve: bool = Field(description="true publishes the pending content", examples=[False])
     notes: str = Field(
         default="",
         max_length=2000,
@@ -131,6 +57,8 @@ class PendingChangesIn(In):
 
 
 class PayoutAccountIn(In):
+    model_config = ConfigDict(title="PayoutAccountLink")
+
     linked_account_id: str = Field(
         min_length=3,
         max_length=64,
@@ -143,33 +71,46 @@ class PayoutAccountIn(In):
     )
 
 
+# ---------------------------------------------------------------- companion review
+
+
 @router.get(
     "/companion-applications",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=list[CompanionProfile],
-    summary="Companion application review queue",
-    description=(
-        "**Who:** staff with `verification_reviewer` (or `super_admin`). `SUBMITTED` applications, "
-        "oldest first, including the automatic content flags for the reviewer. No side effects."
+    summary="[Staff: reviewer] List applications awaiting review",
+    description=doc(
+        "staff with `verification_reviewer`.",
+        "any time.",
+        "`SUBMITTED` applications, oldest first, with automatic content flags; nothing changes.",
     ),
-    responses=STAFF,
+    responses=errors(401, 403, why=STAFF_ERRORS),
 )
-async def companion_review_queue(staff: Reviewer, c: ContainerDep) -> list[CompanionProfile]:
+async def list_application_queue(staff: Reviewer, c: ContainerDep) -> list[CompanionProfile]:
     return await c.companion_service.review_queue()
 
 
 @router.post(
     "/companion-applications/{user_id}/decision",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=CompanionProfile,
-    summary="Approve, reject or request more info on an application",
-    description=(
-        "**Who:** staff with `verification_reviewer` (or `super_admin`). **Requires** `SUBMITTED` (`409`). "
-        "Approving needs a still-complete application (`409` with `details.missing`); rejecting or asking "
-        "for more info needs notes. **Side effects:** status change; on approval the user gains the "
-        "`companion` role (effective at their next sign-in); audit event."
+    summary="[Staff: reviewer] Decide on application",
+    description=doc(
+        "staff with `verification_reviewer`.",
+        "application is `SUBMITTED` and still complete; notes are required unless approving.",
+        "`APPROVED` (user gains the `companion` role at next sign-in), `REJECTED` or "
+        "`MORE_INFO_REQUIRED`; audit event.",
     ),
-    responses=STAFF,
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why=STAFF_ERRORS | {409: "Not `SUBMITTED`, or no longer complete (`INVALID_STATE` / `CONFLICT`)"},
+    ),
 )
-async def decide_companion(
+async def decide_application(
     user_id: str, body: CompanionDecisionIn, staff: Reviewer, c: ContainerDep
 ) -> CompanionProfile:
     p = await c.companion_service.decide(staff.user_id, user_id, body.decision, body.notes)
@@ -179,29 +120,35 @@ async def decide_companion(
 
 @router.get(
     "/companion-profile-changes",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=list[CompanionProfile],
-    summary="Live-profile edits awaiting review",
-    description=(
-        "**Who:** staff with `verification_reviewer` (or `super_admin`). Companions whose "
-        "`pending_content` is waiting for approval. No side effects."
+    summary="[Staff: reviewer] List pending profile changes",
+    description=doc(
+        "staff with `verification_reviewer`.",
+        "any time.",
+        "companions whose edited profile (`pending_content`) awaits review; nothing changes.",
     ),
-    responses=STAFF,
+    responses=errors(401, 403, why=STAFF_ERRORS),
 )
-async def pending_changes(staff: Reviewer, c: ContainerDep) -> list[CompanionProfile]:
+async def list_pending_profile_changes(staff: Reviewer, c: ContainerDep) -> list[CompanionProfile]:
     return await c.companion_service.pending_changes_queue()
 
 
 @router.post(
     "/companion-profile-changes/{user_id}/decision",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=CompanionProfile,
-    summary="Approve or decline live-profile edits",
-    description=(
-        "**Who:** staff with `verification_reviewer` (or `super_admin`). **Requires** pending changes "
-        "(`409`). **Side effects:** approved content becomes public, or is discarded with notes; audit event."
+    summary="[Staff: reviewer] Decide on profile changes",
+    description=doc(
+        "staff with `verification_reviewer`.",
+        "the companion has pending changes; notes are required when declining.",
+        "approved content goes live, or is discarded; audit event.",
     ),
-    responses=STAFF,
+    responses=errors(
+        400, 401, 403, 404, 409, why=STAFF_ERRORS | {409: "No pending changes (`INVALID_STATE`)"}
+    ),
 )
-async def decide_changes(
+async def decide_profile_changes(
     user_id: str, body: PendingChangesIn, staff: Reviewer, c: ContainerDep
 ) -> CompanionProfile:
     p = await c.companion_service.decide_pending_changes(staff.user_id, user_id, body.approve, body.notes)
@@ -217,13 +164,17 @@ async def decide_changes(
 
 @router.post(
     "/companions/{user_id}/suspend",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=CompanionProfile,
-    summary="Suspend a companion",
-    description=(
-        "**Who:** staff with `support` or `safety` (or `super_admin`). **Requires** `APPROVED` or "
-        "`PAUSED` (`409`). **Side effects:** → `SUSPENDED`, hidden from customers; audit event."
+    summary="[Staff: support] Suspend a companion",
+    description=doc(
+        "staff with `support` or `safety`.",
+        "companion is `APPROVED` or `PAUSED`.",
+        "`SUSPENDED` and hidden from customers; audit event.",
     ),
-    responses=STAFF,
+    responses=errors(
+        400, 401, 403, 404, 409, why=STAFF_ERRORS | {409: "Companion is not live (`INVALID_STATE`)"}
+    ),
 )
 async def suspend_companion(user_id: str, body: HoldIn, staff: Support, c: ContainerDep) -> CompanionProfile:
     p = await c.companion_service.suspend(staff.user_id, user_id, body.reason)
@@ -233,13 +184,17 @@ async def suspend_companion(user_id: str, body: HoldIn, staff: Support, c: Conta
 
 @router.post(
     "/companions/{user_id}/reinstate",
+    tags=[Tag.ADMIN_REVIEW],
     response_model=CompanionProfile,
-    summary="Reinstate a suspended companion",
-    description=(
-        "**Who:** staff with `support` or `safety` (or `super_admin`). **Requires** `SUSPENDED` (`409`). "
-        "**Side effects:** → `APPROVED`; audit event."
+    summary="[Staff: support] Reinstate a companion",
+    description=doc(
+        "staff with `support` or `safety`.",
+        "companion is `SUSPENDED`.",
+        "`APPROVED` again; audit event.",
     ),
-    responses=STAFF,
+    responses=errors(
+        400, 401, 403, 404, 409, why=STAFF_ERRORS | {409: "Companion is not suspended (`INVALID_STATE`)"}
+    ),
 )
 async def reinstate_companion(
     user_id: str, body: HoldIn, staff: Support, c: ContainerDep
@@ -249,16 +204,103 @@ async def reinstate_companion(
     return p
 
 
+# ---------------------------------------------------------------- bookings and payouts
+
+
+@router.post(
+    "/bookings/{booking_id}/resolve",
+    tags=[Tag.ADMIN_OPERATIONS],
+    response_model=BookingOut,
+    summary="[Staff: support] Resolve a booking review",
+    description=doc(
+        "staff with `support` or `safety`.",
+        "booking is `DISPUTED`, `NO_SHOW_REPORTED` or `UNDER_REVIEW`; refund 0 to the booking amount.",
+        "`COMPLETED` or `CANCELLED`; refund issued, the rest settled to the companion; audit event.",
+    ),
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why=STAFF_ERRORS | {409: "Booking is not awaiting a staff decision (`INVALID_STATE`)"},
+    ),
+)
+async def resolve_booking_review(
+    booking_id: str, body: ResolveReviewIn, staff: Support, c: ContainerDep
+) -> BookingOut:
+    b = await c.bookings.resolve_review(
+        staff.user_id,
+        booking_id,
+        outcome=body.outcome,
+        customer_refund_paise=body.customer_refund_paise,
+        reason=body.reason,
+    )
+    await _audit(c, staff.user_id, "BOOKING_REVIEW_RESOLVED", booking_id, body.reason)
+    return BookingOut.of(b)
+
+
+@router.post(
+    "/payouts/{payout_id}/hold",
+    tags=[Tag.ADMIN_OPERATIONS],
+    response_model=Payout,
+    summary="[Staff: finance] Hold a payout",
+    description=doc(
+        "staff with `finance`.",
+        "payout is not paid or processing.",
+        "`ON_HOLD` with the reason; audit event.",
+    ),
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why=STAFF_ERRORS | {409: "Payout is already processing or paid (`INVALID_STATE`)"},
+    ),
+)
+async def hold_payout(payout_id: str, body: HoldIn, staff: Finance, c: ContainerDep) -> Payout:
+    p = await c.payouts.hold(payout_id, body.reason)
+    await _audit(c, staff.user_id, "PAYOUT_HOLD", payout_id, body.reason)
+    return p
+
+
+@router.post(
+    "/payouts/{payout_id}/release",
+    tags=[Tag.ADMIN_OPERATIONS],
+    response_model=Payout,
+    summary="[Staff: finance] Release a held payout",
+    description=doc(
+        "staff with `finance`.",
+        "payout is `ON_HOLD` and the companion's payout account is verified.",
+        "`ELIGIBLE`; sent by the next payout run; audit event.",
+    ),
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why=STAFF_ERRORS | {409: "Not on hold, or payout account unverified (`INVALID_STATE`)"},
+    ),
+)
+async def release_payout(payout_id: str, body: HoldIn, staff: Finance, c: ContainerDep) -> Payout:
+    p = await c.payouts.release(payout_id)
+    await _audit(c, staff.user_id, "PAYOUT_RELEASE", payout_id, body.reason)
+    return p
+
+
 @router.post(
     "/companions/{user_id}/payout-account",
+    tags=[Tag.ADMIN_OPERATIONS],
     response_model=CompanionProfile,
-    summary="Link a companion's payout account",
-    description=(
-        "**Who:** staff with `finance` (or `super_admin`). **Requires** a companion application (`404`). "
-        "Records the Razorpay Route linked account and whether it is verified. Payouts are held until it "
-        "is. **Side effects:** account stored; audit event."
+    summary="[Staff: finance] Link a payout account",
+    description=doc(
+        "staff with `finance`.",
+        "the user has a companion application.",
+        "Razorpay Route account stored; payouts stay held until it is verified; audit event.",
     ),
-    responses=STAFF,
+    responses=errors(400, 401, 403, 404, why=STAFF_ERRORS),
 )
 async def link_payout_account(
     user_id: str, body: PayoutAccountIn, staff: Finance, c: ContainerDep
@@ -266,3 +308,30 @@ async def link_payout_account(
     p = await c.companion_service.link_payout_account(user_id, body.linked_account_id, body.verified)
     await _audit(c, staff.user_id, "PAYOUT_ACCOUNT_LINKED", user_id, body.reason)
     return p
+
+
+@router.post(
+    "/customer-verifications/{user_id}/decision",
+    tags=[Tag.ADMIN_OPERATIONS],
+    response_model=StatusOut,
+    summary="[Staff: reviewer] Decide customer verification",
+    description=doc(
+        "staff with `verification_reviewer`.",
+        "customer is in `MANUAL_REVIEW`.",
+        "`VERIFIED` or `REJECTED`; audit event.",
+    ),
+    responses=errors(
+        400,
+        401,
+        403,
+        404,
+        409,
+        why=STAFF_ERRORS | {409: "Customer is not in manual review (`INVALID_STATE`)"},
+    ),
+)
+async def decide_customer_verification(
+    user_id: str, body: VerificationDecisionIn, staff: Reviewer, c: ContainerDep
+) -> StatusOut:
+    user = await c.identity.reviewer_decision(user_id, body.approve)
+    await _audit(c, staff.user_id, "CUSTOMER_VERIFICATION_DECISION", user_id, body.reason)
+    return StatusOut(status=user.customer_verification.value)

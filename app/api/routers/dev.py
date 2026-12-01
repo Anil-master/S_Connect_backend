@@ -12,10 +12,10 @@ import json
 from datetime import date
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import ContainerDep
-from app.api.docs import errors
+from app.api.docs import Tag, doc, errors
 from app.api.schemas import In
 from app.core.config import get_settings
 from app.core.errors import AppError, ErrorCode
@@ -33,7 +33,10 @@ async def require_dev_tools() -> None:
 
 
 router = APIRouter(
-    prefix="/dev", tags=["dev"], dependencies=[Depends(require_dev_tools)], responses=errors(404)
+    prefix="/dev",
+    tags=[Tag.DEV],
+    dependencies=[Depends(require_dev_tools)],
+    responses=errors(404, why={404: "Not found, or dev tools are off (`NOT_FOUND`)"}),
 )
 
 STAFF_ROLES = frozenset(
@@ -58,22 +61,30 @@ async def _user(c: ContainerDep, user_id: str) -> User:
 
 # ---------------------------------------------------------------- schemas
 class DevOtpOut(BaseModel):
+    model_config = ConfigDict(title="DevOtp")
+
     phone: str = Field(description="Normalised E.164 phone number", examples=["+919000000001"])
     code: str = Field(description="Latest 6-digit OTP sent to this phone", examples=["482913"])
 
 
 class CustomerVerificationOut(BaseModel):
+    model_config = ConfigDict(title="DevCustomerVerification")
+
     user_id: str
     customer_verification: str = Field(examples=["VERIFIED"])
 
 
 class CompanionIdentityOut(BaseModel):
+    model_config = ConfigDict(title="DevCompanionIdentity")
+
     user_id: str
     identity_verified: bool
     missing: list[str] = Field(description="What is still missing before the application can be submitted")
 
 
 class RolesIn(In):
+    model_config = ConfigDict(title="StaffRolesGrant")
+
     roles: list[Role] = Field(
         min_length=1,
         max_length=5,
@@ -83,12 +94,16 @@ class RolesIn(In):
 
 
 class RolesOut(BaseModel):
+    model_config = ConfigDict(title="UserRoles")
+
     user_id: str
     roles: list[Role]
     note: str = "Sign in again (or call /auth/refresh) to get an access token that carries the new roles."
 
 
 class SimulatedPaymentOut(BaseModel):
+    model_config = ConfigDict(title="SimulatedPayment")
+
     booking_id: str
     provider_order_id: str
     provider_payment_id: str
@@ -103,6 +118,8 @@ class SimulatedPaymentOut(BaseModel):
 
 
 class SweepOut(BaseModel):
+    model_config = ConfigDict(title="SweepResult")
+
     expired_unanswered: int = Field(description="REQUESTED bookings past their response deadline → EXPIRED")
     expired_unpaid: int = Field(description="ACCEPTED_AWAITING_PAYMENT bookings past payment deadline")
     auto_completed: int = Field(description="IN_PROGRESS bookings past auto_complete_at → COMPLETED")
@@ -112,17 +129,16 @@ class SweepOut(BaseModel):
 # ---------------------------------------------------------------- endpoints
 @router.get(
     "/otp/{phone}",
-    summary="Read the latest OTP sent to a phone",
-    description=(
-        "**Who:** anyone (dev only). Returns the most recent code the fake SMS provider recorded for "
-        "this phone, so you can complete `POST /auth/verify-otp`. Call `POST /auth/send-otp` first. "
-        "Accepts `+919000000001`, `919000000001` or `9000000001`. No side effects. With Mongo storage "
-        "the fake SMS outbox lives in the API process, so use a single uvicorn worker."
-    ),
     response_model=DevOtpOut,
+    summary="[Dev] Get latest OTP",
+    description=doc(
+        "anyone (dev only).",
+        "after `POST /auth/send-otp` for this phone (single uvicorn worker with Mongo storage).",
+        "the last code the fake SMS provider recorded; nothing changes.",
+    ),
     responses=errors(400),
 )
-async def latest_otp(phone: str, c: ContainerDep) -> DevOtpOut:
+async def get_latest_otp(phone: str, c: ContainerDep) -> DevOtpOut:
     sms = c.providers.get("sms")
     if not isinstance(sms, FakeSms):
         raise AppError(ErrorCode.NOT_FOUND, "Fake SMS provider is not active")
@@ -135,14 +151,13 @@ async def latest_otp(phone: str, c: ContainerDep) -> DevOtpOut:
 
 @router.post(
     "/users/{user_id}/verify-customer",
-    summary="Mark a customer as identity-verified",
-    description=(
-        "**Who:** anyone (dev only). Feeds a `PASSED` KYC result (date of birth 25 years ago, "
-        "face match) through the real `IdentityService.apply_provider_result`, exactly as the KYC "
-        "webhook would. **Side effect:** `customer_verification` becomes `VERIFIED`, which booking "
-        "requests require. Idempotent."
-    ),
     response_model=CustomerVerificationOut,
+    summary="[Dev] Verify a customer",
+    description=doc(
+        "anyone (dev only).",
+        "the user exists.",
+        "a passed KYC result (adult, face match) goes through the real identity service: `VERIFIED`.",
+    ),
 )
 async def verify_customer(user_id: str, c: ContainerDep) -> CustomerVerificationOut:
     await _user(c, user_id)
@@ -161,14 +176,13 @@ async def verify_customer(user_id: str, c: ContainerDep) -> CustomerVerification
 
 @router.post(
     "/users/{user_id}/verify-companion-identity",
-    summary="Mark a companion applicant's identity as verified",
-    description=(
-        "**Who:** anyone (dev only). **Requires** a companion application "
-        "(`POST /companion-applications` first). Calls `CompanionService.record_identity_result` with a "
-        "passed check and an adult date of birth, as the companion KYC webhook would. **Side effect:** "
-        "`identity_verified=true`, which `/companion-applications/me/submit` requires."
-    ),
     response_model=CompanionIdentityOut,
+    summary="[Dev] Verify companion identity",
+    description=doc(
+        "anyone (dev only).",
+        "the user has a companion application (`POST /companion-applications`).",
+        "`identity_verified=true`, which submitting the application requires.",
+    ),
 )
 async def verify_companion_identity(user_id: str, c: ContainerDep) -> CompanionIdentityOut:
     profile = await c.companion_service.record_identity_result(
@@ -183,17 +197,16 @@ async def verify_companion_identity(user_id: str, c: ContainerDep) -> CompanionI
 
 @router.post(
     "/users/{user_id}/roles",
-    summary="Grant staff roles to a user",
-    description=(
-        "**Who:** anyone (dev only). Adds staff roles (`support`, `verification_reviewer`, `finance`, "
-        "`safety`, `super_admin`) to the user's existing roles. The `companion` role cannot be granted here; "
-        "it comes from an approved application. **Side effect:** roles are stored on the user, but "
-        "existing access tokens keep the old roles. Sign in again or refresh."
-    ),
     response_model=RolesOut,
+    summary="[Dev] Grant staff roles",
+    description=doc(
+        "anyone (dev only).",
+        "only staff roles; `companion` comes from an approved application.",
+        "roles added to the user; sign in again or refresh to get them in the access token.",
+    ),
     responses=errors(400),
 )
-async def grant_roles(user_id: str, body: RolesIn, c: ContainerDep) -> RolesOut:
+async def grant_staff_roles(user_id: str, body: RolesIn, c: ContainerDep) -> RolesOut:
     not_staff = sorted(r.value for r in body.roles if r not in STAFF_ROLES)
     if not_staff:
         raise AppError(ErrorCode.VALIDATION_ERROR, "Only staff roles can be granted", roles=not_staff)
@@ -205,17 +218,14 @@ async def grant_roles(user_id: str, body: RolesIn, c: ContainerDep) -> RolesOut:
 
 @router.post(
     "/bookings/{booking_id}/simulate-payment",
-    summary="Pay for a booking with a simulated Razorpay webhook",
-    description=(
-        "**Who:** anyone (dev only). **Requires** booking status `ACCEPTED_AWAITING_PAYMENT` within its "
-        "payment window. Creates (or reuses) the checkout order via `PaymentService.create_order` for the "
-        "booking's customer. It then builds a Razorpay-style `payment.captured` event for the exact order "
-        "amount, signs the raw body with the configured webhook secret (HMAC-SHA256) and passes it to "
-        "`PaymentService.handle_webhook`, so the real signature, amount and idempotency checks run. "
-        "**Side effects:** payment captured, ledger posted, booking → `CONFIRMED`."
-    ),
     response_model=SimulatedPaymentOut,
-    responses=errors(409),
+    summary="[Dev] Simulate a payment",
+    description=doc(
+        "anyone (dev only).",
+        "booking is `ACCEPTED_AWAITING_PAYMENT` within its payment window.",
+        "a signed `payment.captured` webhook runs the real payment checks: booking `CONFIRMED`.",
+    ),
+    responses=errors(409, why={409: "Booking is not awaiting payment (`INVALID_STATE`)"}),
 )
 async def simulate_payment(booking_id: str, c: ContainerDep) -> SimulatedPaymentOut:
     booking = await c.bookings_repo.get(booking_id)
@@ -260,13 +270,13 @@ async def simulate_payment(booking_id: str, c: ContainerDep) -> SimulatedPayment
 
 @router.post(
     "/run-sweepers",
-    summary="Run the background sweepers now",
-    description=(
-        "**Who:** anyone (dev only). Runs what Celery Beat runs on a schedule, once, in this process: "
-        "expire unanswered requests, expire unpaid acceptances, auto-complete finished bookings, and "
-        "process eligible payouts. **Side effects:** whatever is due *now* moves state; nothing else."
-    ),
     response_model=SweepOut,
+    summary="[Dev] Run background sweepers",
+    description=doc(
+        "anyone (dev only).",
+        "any time.",
+        "expires unanswered and unpaid bookings, auto-completes finished ones, sends eligible payouts.",
+    ),
 )
 async def run_sweepers(c: ContainerDep) -> SweepOut:
     return SweepOut(
@@ -279,14 +289,13 @@ async def run_sweepers(c: ContainerDep) -> SweepOut:
 
 @router.get(
     "/bookings/{booking_id}/events",
-    summary="Show a booking's event history",
-    description=(
-        "**Who:** anyone (dev only). Oldest-first audit trail of a booking: every status change with "
-        "actor, from/to status, time and metadata. No side effects."
-    ),
     response_model=list[BookingEvent],
+    summary="[Dev] List booking events",
+    description=doc(
+        "anyone (dev only).", "the booking exists.", "every status change, oldest first; nothing changes."
+    ),
 )
-async def booking_events(booking_id: str, c: ContainerDep) -> list[BookingEvent]:
+async def list_booking_events(booking_id: str, c: ContainerDep) -> list[BookingEvent]:
     if await c.bookings_repo.get(booking_id) is None:
         raise AppError(ErrorCode.NOT_FOUND, "Booking not found")
     return await c.bookings_repo.events_for(booking_id)

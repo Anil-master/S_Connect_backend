@@ -5,6 +5,7 @@ Requires a replica set: accept_if_free uses a multi-document transaction.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
@@ -17,7 +18,17 @@ from app.core.errors import AppError, ErrorCode
 from app.infra.mongo.base import from_doc, to_doc
 from app.modules.auth.models import OtpChallenge, RefreshToken, User
 from app.modules.bookings.models import SLOT_HOLDING, Booking, BookingEvent, BookingStatus
-from app.modules.companions.models import ApprovalStatus, AvailabilityWindow, CompanionProfile, Listing
+from app.modules.companions.models import (
+    DESCENDING_SORTS,
+    NO_APPROVAL_TIME,
+    ApprovalStatus,
+    AvailabilityWindow,
+    CompanionProfile,
+    Listing,
+    SearchHit,
+    SearchQuery,
+    SearchSort,
+)
 from app.modules.payments.models import LedgerTransaction, Payment, PaymentStatus, Refund
 from app.modules.payouts.service import Payout, PayoutStatus
 
@@ -157,9 +168,138 @@ class MongoCompanions:
         }
         return await self.blocks.count_documents(q, limit=1) > 0
 
+    async def blocked_ids(self, user_id: str) -> set[str]:
+        cursor = self.blocks.find({"$or": [{"blocker_id": user_id}, {"blocked_id": user_id}]})
+        return {str(d["blocked_id"] if d["blocker_id"] == user_id else d["blocker_id"]) async for d in cursor}
+
+    async def search(self, query: SearchQuery) -> list[SearchHit]:
+        hits: list[SearchHit] = []
+        async for doc in await self.profiles.aggregate(_search_pipeline(query)):
+            price, count = doc.pop("from_price_paise"), doc.pop("listing_count")
+            distance, approved_at = doc.pop("distance_km", None), doc.pop("approved_at")
+            hits.append(
+                SearchHit(
+                    profile=_must(from_doc(CompanionProfile, doc, id_field="user_id")),
+                    from_price_paise=int(price),
+                    listing_count=int(count),
+                    distance_km=float(distance) if distance is not None else None,
+                    approved_at=approved_at,
+                )
+            )
+        return hits
+
     async def linked_account_id(self, companion_id: str) -> str | None:
         doc = await self.payout_accounts.find_one({"_id": companion_id, "status": "ACTIVE"})
         return str(doc["linked_account_id"]) if doc else None
+
+
+_SORT_FIELD = {
+    SearchSort.DISTANCE: "distance_km",
+    SearchSort.PRICE_LOW: "from_price_paise",
+    SearchSort.PRICE_HIGH: "from_price_paise",
+    SearchSort.NEWEST: "approved_at",
+}
+
+
+def _ci_exact(value: str) -> dict[str, str]:
+    """Case-insensitive whole-string match (for content.city and items of content.languages)."""
+    return {"$regex": f"^{re.escape(value)}$", "$options": "i"}
+
+
+def _search_pipeline(q: SearchQuery) -> list[dict[str, Any]]:
+    """Same semantics as MemoryCompanions.search: filter, then the requested sort, then _id ascending."""
+    match: dict[str, Any] = {"approval_status": ApprovalStatus.APPROVED.value}
+    if q.exclude_ids:
+        match["_id"] = {"$nin": sorted(q.exclude_ids)}
+    if q.language:
+        match["content.languages"] = _ci_exact(q.language)
+
+    pipeline: list[dict[str, Any]] = []
+    if q.near is not None:
+        lat, lng = q.near
+        pipeline.append(
+            {
+                "$geoNear": {
+                    "near": {"type": "Point", "coordinates": [lng, lat]},
+                    "key": "approx_location",
+                    "distanceField": "distance_m",  # metres for GeoJSON points
+                    "maxDistance": q.radius_km * 1000,
+                    "spherical": True,
+                    "query": match,
+                }
+            }
+        )
+    else:
+        pipeline.append({"$match": {**match, "content.city": _ci_exact(q.city or "")}})
+
+    per_hour = {
+        "$cond": [
+            {"$eq": ["$listing_type", "HOURLY"]},
+            "$hourly_rate_paise",
+            {
+                "$floor": {
+                    "$divide": [{"$multiply": ["$package_price_paise", 60]}, "$package_duration_minutes"]
+                }
+            },
+        ]
+    }
+    pipeline += [
+        {
+            "$lookup": {
+                "from": "companion_listings",
+                "localField": "_id",
+                "foreignField": "companion_id",
+                "pipeline": [
+                    {"$match": {"active": True}},
+                    {"$project": {"_id": 0, "category": 1, "per_hour": {"$toLong": per_hour}}},
+                ],
+                "as": "active_listings",
+            }
+        },
+        {"$match": {"active_listings.0": {"$exists": True}}},
+    ]
+    if q.activity:
+        pipeline.append({"$match": {"active_listings.category": q.activity}})
+
+    fields: dict[str, Any] = {
+        "from_price_paise": {"$min": "$active_listings.per_hour"},
+        "listing_count": {"$size": "$active_listings"},
+        "approved_at": {"$ifNull": ["$decided_at", NO_APPROVAL_TIME]},
+    }
+    if q.near is not None:
+        # rounded_distance_km(): nearest 0.5 km, halves up, minimum 0.5 km.
+        half_km_steps = {"$floor": {"$add": [{"$divide": ["$distance_m", 500]}, 0.5]}}
+        fields["distance_km"] = {"$max": [0.5, {"$divide": [half_km_steps, 2]}]}
+    pipeline.append({"$addFields": fields})
+
+    price: dict[str, int] = {}
+    if q.min_price_paise is not None:
+        price["$gte"] = q.min_price_paise
+    if q.max_price_paise is not None:
+        price["$lte"] = q.max_price_paise
+    if price:
+        pipeline.append({"$match": {"from_price_paise": price}})
+
+    field = _SORT_FIELD[q.sort]
+    descending = q.sort in DESCENDING_SORTS
+    if q.after is not None:
+        beyond = "$lt" if descending else "$gt"
+        pipeline.append(
+            {
+                "$match": {
+                    "$or": [
+                        {field: {beyond: q.after.value}},
+                        {field: q.after.value, "_id": {"$gt": q.after.companion_id}},
+                    ]
+                }
+            }
+        )
+    pipeline += [
+        {"$sort": {field: -1 if descending else 1, "_id": 1}},
+        {"$limit": q.limit},
+        {"$project": {"active_listings": 0, "distance_m": 0}},
+    ]
+    return pipeline
 
 
 class MongoBookings:

@@ -5,26 +5,32 @@ from typing import Annotated
 from fastapi import APIRouter, Header, Query, Request
 
 from app.api.deps import ClaimsDep, ContainerDep
-from app.api.docs import errors
+from app.api.docs import Tag, doc, errors
 from app.api.schemas import CheckoutOut
 
-router = APIRouter(tags=["payments"])
+router = APIRouter(tags=[Tag.PAYMENTS])
 
 
 @router.post(
     "/payments/create-order",
     response_model=CheckoutOut,
-    summary="Create the checkout order for an accepted booking",
-    description=(
-        "**Who:** the booking's customer. **Requires** status `ACCEPTED_AWAITING_PAYMENT` and the "
-        "payment deadline not passed (`409` otherwise). Creates a Razorpay order for the server-side "
-        "amount; calling again returns the same open order. The booking is confirmed only by the signed "
-        "`payment.captured` webhook, never by the app. **Locally:** use "
-        "`POST /api/v1/dev/bookings/{booking_id}/simulate-payment` instead of the checkout SDK."
+    summary="[Customer] Create a checkout order",
+    description=doc(
+        "the booking's customer.",
+        "booking is `ACCEPTED_AWAITING_PAYMENT` and the payment deadline has not passed.",
+        "a Razorpay order for the server-computed amount (the same open order if called again); the "
+        "booking is confirmed only by the payment webhook "
+        "(locally: `POST /dev/bookings/{id}/simulate-payment`).",
     ),
-    responses=errors(400, 401, 404, 409),
+    responses=errors(
+        400,
+        401,
+        404,
+        409,
+        why={409: "Booking is not awaiting payment, or the deadline passed (`INVALID_STATE`)"},
+    ),
 )
-async def create_order(
+async def create_checkout_order(
     request: Request,
     claims: ClaimsDep,
     c: ContainerDep,

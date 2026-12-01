@@ -7,10 +7,15 @@ Edits to an approved profile go to `pending_content` and stay hidden until staff
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import math
-from datetime import date, datetime, timedelta
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.clock import Clock, ensure_utc
 from app.core.errors import AppError, ErrorCode
@@ -32,12 +37,20 @@ from app.modules.companions.models import (
     ListingType,
     ProfileContent,
     RequestPreferences,
+    SearchAfter,
+    SearchHit,
+    SearchQuery,
+    SearchSort,
+    sort_value,
 )
 from app.modules.identity.service import age_on
 
 A = ApprovalStatus
 EDITABLE_APPLICATION = frozenset({A.DRAFT, A.MORE_INFO_REQUIRED})
 LIVE = frozenset({A.APPROVED, A.PAUSED})
+IST = ZoneInfo("Asia/Kolkata")
+MAX_SEARCH_LIMIT = 50
+MIN_RADIUS_KM, MAX_RADIUS_KM = 1.0, 50.0
 
 
 class ListingInput(BaseModel):
@@ -70,6 +83,97 @@ class PublicProfile(BaseModel):
 class FreeSlot(BaseModel):
     start_at: datetime
     end_at: datetime
+
+
+class SearchParams(BaseModel):
+    """Customer-facing search input (BRD 5). Validated in CompanionService.search."""
+
+    lat: float | None = None
+    lng: float | None = None
+    radius_km: float = 10.0
+    city: str | None = None
+    activity: str | None = None
+    min_price_paise: int | None = None
+    max_price_paise: int | None = None
+    language: str | None = None
+    available_on: date | None = None  # Asia/Kolkata calendar day
+    sort: SearchSort | None = None  # default: distance with lat/lng, otherwise newest
+    limit: int = 20
+    cursor: str | None = None
+
+
+class CompanionCard(BaseModel):
+    """One search result: a summary, never the full profile, and never coordinates."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "companion_id": "6f1d2c3b4a5e6f7a8b9c0d1e",
+                    "display_name": "Meera",
+                    "city": "Jaipur",
+                    "photo_ref": "demo/meera-1.jpg",
+                    "activities": ["food_coffee", "walk_park", "museum_culture"],
+                    "languages": ["Hindi", "English"],
+                    "from_price_paise": 50000,
+                    "listing_count": 1,
+                    "identity_verified": True,
+                    "location_required": False,
+                    "distance_km": 1.5,
+                }
+            ]
+        }
+    )
+
+    companion_id: str
+    display_name: str
+    city: str
+    photo_ref: str | None = Field(description="First profile photo (private storage key), if any")
+    activities: list[str]
+    languages: list[str]
+    from_price_paise: int = Field(
+        description="Lowest price per hour across active listings, in paise (packages: price per hour, "
+        "rounded down)"
+    )
+    listing_count: int = Field(description="Number of active listings")
+    identity_verified: bool
+    location_required: bool = Field(description="Companion asks for live location during meetups")
+    distance_km: float | None = Field(
+        description="Approximate distance from the searched point, rounded to the nearest 0.5 km "
+        "(minimum 0.5). `null` for city searches."
+    )
+
+
+class SearchPage(BaseModel):
+    items: list[CompanionCard]
+    next_cursor: str | None = Field(
+        description="Pass as `cursor` to get the next page; `null` when there are no more results"
+    )
+
+
+def _encode_cursor(sort: SearchSort, after: SearchAfter) -> str:
+    value = after.value.isoformat() if isinstance(after.value, datetime) else after.value
+    raw = json.dumps({"s": sort.value, "v": value, "id": after.companion_id}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str, sort: SearchSort) -> SearchAfter:
+    bad = AppError(ErrorCode.VALIDATION_ERROR, "Invalid cursor", fields={"cursor": "invalid"})
+    try:
+        data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+        if data["s"] != sort.value or not isinstance(data["id"], str):
+            raise bad
+        raw = data["v"]
+        value: float | int | datetime
+        if sort is SearchSort.NEWEST:
+            value = ensure_utc(datetime.fromisoformat(raw))
+        elif sort is SearchSort.DISTANCE:
+            value = float(raw)
+        else:
+            value = int(raw)
+        return SearchAfter(value=value, companion_id=data["id"])
+    except (binascii.Error, UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
+        raise bad from e
 
 
 def fuzz_location(lat: float, lng: float, grid: float) -> GeoPoint:
@@ -431,6 +535,102 @@ class CompanionService:
             location_required=profile.location_required,
             identity_verified=profile.identity_verified,
             listings=await self._repo.listings_for(companion_id, active_only=True),
+        )
+
+    async def search(self, viewer_id: str | None, params: SearchParams) -> SearchPage:
+        """Discovery (BRD 5). No boosting: order is the requested sort, then companion_id ascending.
+
+        Storage returns approved companions with an active listing, already filtered and sorted.
+        Here we exclude the viewer and blocked users, apply `available_on`, and build cards. Pages are
+        keyset-paginated on (sort value, companion_id); the cursor points at the last companion
+        examined, so companions skipped by `available_on` are never re-scanned or returned twice.
+        """
+        query = self._search_query(params)
+        if viewer_id:
+            hidden = {viewer_id} | await self._repo.blocked_ids(viewer_id)
+            query = replace(query, exclude_ids=frozenset(hidden))
+        if params.cursor:
+            query = replace(query, after=_decode_cursor(params.cursor, query.sort))
+        cards: list[CompanionCard] = []
+        while True:
+            batch = await self._repo.search(query)
+            storage_has_more = len(batch) == query.limit  # we asked for one row more than a page
+            for i, hit in enumerate(batch):
+                last = SearchAfter(value=sort_value(hit, query.sort), companion_id=hit.profile.user_id)
+                if await self._free_on(hit, params.available_on):
+                    cards.append(self._card(hit))
+                if len(cards) == params.limit:
+                    more = i < len(batch) - 1 or storage_has_more
+                    return SearchPage(
+                        items=cards, next_cursor=_encode_cursor(query.sort, last) if more else None
+                    )
+            if not storage_has_more:
+                return SearchPage(items=cards, next_cursor=None)
+            query = replace(query, after=last)
+
+    def _search_query(self, p: SearchParams) -> SearchQuery:
+        fields: dict[str, str] = {}
+        near = None
+        if p.lat is not None and p.lng is not None:
+            near = (p.lat, p.lng)
+        elif p.lat is not None or p.lng is not None:
+            fields["lat/lng"] = "give both lat and lng"
+        city = (p.city or "").strip() or None
+        if near is None and city is None and not fields:
+            fields["lat/lng|city"] = "give lat and lng, or city"
+        if not MIN_RADIUS_KM <= p.radius_km <= MAX_RADIUS_KM:
+            fields["radius_km"] = f"between {MIN_RADIUS_KM:g} and {MAX_RADIUS_KM:g}"
+        if p.activity is not None and p.activity not in self._policy.activity_categories:
+            fields["activity"] = "unknown activity category"
+        if any(x is not None and x < 0 for x in (p.min_price_paise, p.max_price_paise)):
+            fields["price"] = "prices cannot be negative"
+        elif (
+            p.min_price_paise is not None
+            and p.max_price_paise is not None
+            and p.min_price_paise > p.max_price_paise
+        ):
+            fields["price"] = "min_price_paise is above max_price_paise"
+        if not 1 <= p.limit <= MAX_SEARCH_LIMIT:
+            fields["limit"] = f"between 1 and {MAX_SEARCH_LIMIT}"
+        sort = p.sort or (SearchSort.DISTANCE if near else SearchSort.NEWEST)
+        if sort is SearchSort.DISTANCE and near is None and "lat/lng|city" not in fields:
+            fields["sort"] = "distance sort needs lat and lng"
+        if fields:
+            raise AppError(ErrorCode.VALIDATION_ERROR, "Invalid search", fields=fields)
+        return SearchQuery(
+            sort=sort,
+            # One extra row per storage call tells us whether more exist after the page.
+            limit=p.limit + 1,
+            near=near,
+            radius_km=p.radius_km,
+            city=None if near else city,
+            activity=p.activity,
+            language=(p.language or "").strip() or None,
+            min_price_paise=p.min_price_paise,
+            max_price_paise=p.max_price_paise,
+        )
+
+    async def _free_on(self, hit: SearchHit, day: date | None) -> bool:
+        if day is None:
+            return True
+        start = datetime.combine(day, time(), IST)
+        return bool(await self.free_slots(hit.profile.user_id, start, start + timedelta(days=1)))
+
+    @staticmethod
+    def _card(hit: SearchHit) -> CompanionCard:
+        p, c = hit.profile, hit.profile.content
+        return CompanionCard(
+            companion_id=p.user_id,
+            display_name=c.display_name,
+            city=c.city,
+            photo_ref=c.photo_refs[0] if c.photo_refs else None,
+            activities=c.activities,
+            languages=c.languages,
+            from_price_paise=hit.from_price_paise,
+            listing_count=hit.listing_count,
+            identity_verified=p.identity_verified,
+            location_required=p.location_required,
+            distance_km=hit.distance_km,
         )
 
     # ================================================================ helpers

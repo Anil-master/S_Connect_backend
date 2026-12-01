@@ -6,26 +6,25 @@ import hmac
 from fastapi import APIRouter, Header, Request
 
 from app.api.deps import ClaimsDep, ContainerDep
-from app.api.docs import errors
+from app.api.docs import Tag, doc, errors
 from app.api.schemas import VerificationStartOut, VerificationStatusOut
 from app.core.errors import AppError, ErrorCode
 from app.modules.identity.service import ProviderResult
 
-router = APIRouter(tags=["identity"])
+router = APIRouter(tags=[Tag.VERIFICATION])
 
 
 @router.post(
     "/users/me/verification",
     response_model=VerificationStartOut,
-    summary="Start customer identity verification",
-    description=(
-        "**Who:** any signed-in user. Opens a KYC session with the provider (ID document, selfie and "
-        "age check) and returns the session URL/token for the app SDK. **Side effect:** status becomes "
-        "`PENDING`; the provider's webhook later sets `VERIFIED`, `REJECTED` (under 18) or "
-        "`MANUAL_REVIEW`. Already verified → `409`. **Locally:** skip the provider with "
-        "`POST /api/v1/dev/users/{user_id}/verify-customer`."
+    summary="[Customer] Start identity verification",
+    description=doc(
+        "a signed-in customer.",
+        "not yet `VERIFIED`.",
+        "a KYC session (ID, selfie, age) opens and status becomes `PENDING`; the provider's result "
+        "arrives by webhook (locally: `POST /dev/users/{user_id}/verify-customer`).",
     ),
-    responses=errors(401, 404, 409),
+    responses=errors(401, 404, 409, why={409: "Already verified or in review (`INVALID_STATE`)"}),
 )
 async def start_verification(claims: ClaimsDep, c: ContainerDep) -> VerificationStartOut:
     return VerificationStartOut(session=await c.identity.start_customer_verification(claims.user_id))
@@ -34,14 +33,15 @@ async def start_verification(claims: ClaimsDep, c: ContainerDep) -> Verification
 @router.get(
     "/users/me/verification",
     response_model=VerificationStatusOut,
-    summary="Get my verification status",
-    description=(
-        "**Who:** any signed-in user. Returns `NOT_STARTED`, `PENDING`, `MANUAL_REVIEW`, `VERIFIED` or "
-        "`REJECTED`. Booking requests need `VERIFIED`. No side effects."
+    summary="[Customer] Get my verification status",
+    description=doc(
+        "a signed-in customer.",
+        "any time.",
+        "`NOT_STARTED`, `PENDING`, `MANUAL_REVIEW`, `VERIFIED` or `REJECTED`; nothing changes.",
     ),
     responses=errors(401),
 )
-async def verification_status(claims: ClaimsDep, c: ContainerDep) -> VerificationStatusOut:
+async def get_verification_status(claims: ClaimsDep, c: ContainerDep) -> VerificationStatusOut:
     user = await c.users.get(claims.user_id)
     return VerificationStatusOut(status=user.customer_verification.value if user else "UNKNOWN")
 
